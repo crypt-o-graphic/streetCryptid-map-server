@@ -1,12 +1,7 @@
 package httpapi
 
 import (
-	"bytes"
-	"compress/gzip"
-	"context"
-	"encoding/binary"
 	"fmt"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -23,7 +18,7 @@ import (
 
 	"github.com/junephilip/streetcryptid-map-server/internal/cache"
 	"github.com/junephilip/streetcryptid-map-server/internal/martin"
-	"github.com/junephilip/streetcryptid-map-server/internal/privacy"
+	"github.com/junephilip/streetcryptid-map-server/internal/replay"
 )
 
 // TestBuildCost measures what one bundle build costs, from real tiles. It is
@@ -41,13 +36,13 @@ func TestBuildCost(t *testing.T) {
 	if dir == "" {
 		t.Skip("MAPAPI_COST_STREAMS not set")
 	}
-	src := costSource{}
+	src := &replay.Source{AnyAnchor: true}
 	for _, z := range []int{11, 12, 14} {
 		stream, err := os.ReadFile(filepath.Join(dir, fmt.Sprintf("z%d.scb3", z)))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := src.load(stream); err != nil {
+		if err := src.Load(stream); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -62,7 +57,7 @@ func TestBuildCost(t *testing.T) {
 	t.Logf("GOMAXPROCS=%d GOGC=%s GOMEMLIMIT=%s parallel=%d builds=%d", runtime.GOMAXPROCS(0), os.Getenv("GOGC"), os.Getenv("GOMEMLIMIT"), parallel, builds)
 	t.Logf("%-8s %9s %10s %10s %9s %8s %8s", "route", "response", "peak heap", "allocated", "cpu", "wall", "per-build")
 	for _, z := range []int{11, 12, 14} {
-		for _, version := range []string{"v1", "v2", "v3"} {
+		for _, version := range []string{"v1", "v2", "v3", "v4"} {
 			f := newFakeMartin()
 			c := martin.New(martin.Config{BaseURL: f.srv.URL + "/planet"})
 			cch, err := cache.New(t.TempDir(), 16<<30)
@@ -154,83 +149,3 @@ func (d *discard) WriteHeader(code int) {
 }
 func (d *discard) Write(b []byte) (int, error) { d.n += int64(len(b)); return len(b), nil }
 func (d *discard) Flush()                      {}
-
-// costSource replays stored tiles by zoom and position under the anchor.
-type costSource map[int][][]byte
-
-func (c costSource) load(stream []byte) error {
-	if len(stream) < 20 || string(stream[:4]) != "SCB3" {
-		return fmt.Errorf("not an SCB3 stream")
-	}
-	stages := int(binary.BigEndian.Uint32(stream[16:]))
-	rest := stream[20:]
-	parts := map[byte][][]byte{}
-	for range stages {
-		n := int(binary.BigEndian.Uint32(rest))
-		zoom, part, payload := int(rest[4]), rest[5], rest[40:40+n]
-		rest = rest[40+n:]
-		count := int(binary.BigEndian.Uint32(payload[16:]))
-		body := payload[20:]
-		entries := make([][]byte, count)
-		for i := range entries {
-			size := binary.BigEndian.Uint32(body)
-			body = body[4:]
-			if size != 0xFFFFFFFF {
-				entries[i], body = body[:size], body[size:]
-			}
-		}
-		if part == 0 {
-			c[zoom] = entries
-			continue
-		}
-		parts[part] = entries
-		if len(parts) < 2 {
-			continue
-		}
-		// A stored z14 tile is both parts' layers in one gzip member.
-		full := make([][]byte, count)
-		for i := range full {
-			var raw bytes.Buffer
-			for _, p := range []byte{1, 2} {
-				if parts[p][i] == nil {
-					continue
-				}
-				zr, err := gzip.NewReader(bytes.NewReader(parts[p][i]))
-				if err != nil {
-					return err
-				}
-				if _, err := io.Copy(&raw, zr); err != nil {
-					return err
-				}
-			}
-			if raw.Len() == 0 {
-				continue
-			}
-			member, err := gzipMember(raw.Bytes())
-			if err != nil {
-				return err
-			}
-			full[i] = member
-		}
-		c[zoom] = full
-	}
-	return nil
-}
-
-func (c costSource) GetTileStored(_ context.Context, t privacy.TileCoord) ([]byte, bool, error) {
-	shift := uint(t.Z - privacy.PrivacyAnchorZoom)
-	side := 1 << shift
-	stored := c[t.Z][(t.Y&(side-1))*side+t.X&(side-1)]
-	if stored == nil {
-		return nil, false, nil
-	}
-	return append(make([]byte, 0, len(stored)), stored...), true, nil
-}
-
-func (c costSource) GetTileBytes(ctx context.Context, t privacy.TileCoord) ([]byte, error) {
-	stored, gzipped, err := c.GetTileStored(ctx, t)
-	if err != nil || stored == nil {
-		return nil, err
-	}
-	return inflateStored(stored, gzipped)
-}

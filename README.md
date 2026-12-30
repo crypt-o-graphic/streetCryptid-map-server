@@ -304,6 +304,24 @@ framing, and `testdata/mvt-slim-sample.json` holds one raw tile with a layer
 of every kind beside its ground, buildings, labels and full parts, as hex.
 Regenerate them only with `UPDATE_SCB4_FIXTURE=1`.
 
+#### Real tiles on a workstation
+
+The fixture server can serve real tiles without the planet archive, out of v3
+streams saved from a server. Development only: it is a flag of the fixture
+command, which binds loopback only and is not in the production image.
+
+```bash
+mkdir streams && curl -o streams/tokyo-14.scb3 <tile-url>/bundle/v3/909/403/14
+go run ./cmd/fixture-server -listen 127.0.0.1:8089 -replay streams
+curl -o tokyo-14.scb4 http://127.0.0.1:8089/planet/bundle/v4/909/403/14
+```
+
+Every `*.scb3` in the directory is loaded and served under its own anchor
+through the real v1 to v4 handlers and cache; a z14 stream provides z13 and
+z14, and a z11, z12 or z13 stream its own zoom. Anything not covered is empty.
+The v3 route gives a saved stream back byte for byte. `curl --limit-rate
+1250k` stands in for a 10 Mbit/s phone.
+
 ### Persistent cache and bounded builds
 
 The default cache budget is **4 GiB of representation payloads**, on a **6 GiB
@@ -641,6 +659,7 @@ internal/scb2         progressive framing + raw stage integrity + golden fixture
 internal/scb3         SCB3 framing (gzip-entry stages, z14 layer split) + golden fixtures
 internal/scb4         SCB4 framing (ground / buildings / labels stages) + golden fixtures
 internal/mvt          MVT layer split without re-encoding (v3); slimming re-encode (v4)
+internal/replay       development tile source: tiles out of saved SCB3 streams
 internal/pmtiles      bounded direct PMTiles v3 file reader + directory LRU
 internal/martin       bounded localhost Martin client
 internal/cache        disk LRU bundle cache + in-flight dedup
