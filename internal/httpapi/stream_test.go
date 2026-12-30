@@ -354,6 +354,8 @@ func TestAdmissionAndDeadline(t *testing.T) {
 	defer f.close()
 	s := newTestServer(t, f)
 	s.cfg.BundleTimeout = 150 * time.Millisecond
+	// Shorter than the stuck build, so a waiter is shed rather than admitted.
+	s.cfg.BundleQueueWait = 20 * time.Millisecond
 	entered := make(chan struct{})
 	var once sync.Once
 	s.source = tileFunc(func(ctx context.Context, _ privacy.TileCoord) ([]byte, error) {

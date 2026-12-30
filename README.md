@@ -241,7 +241,13 @@ LRU budget. Oversized individual cache objects
 and explicitly disabled persistence still allow uncached responses.
 
 `BUNDLE_MAX_BUILDS` defaults to **1**, bounding whole-build working sets across
-both versions; overload returns 503 with Retry-After. `BUNDLE_WORKERS` remains
+all versions. A request that finds the slot busy waits for it, up to
+`BUNDLE_QUEUE_WAIT` (default 15s, at most 64 waiting): a cold map region asks
+for several bundles at once and each build is short, so shedding at once failed
+most of them. Past either bound the answer is 503 with `Retry-After`, and
+`mapapi_bundle_shed_total` counts it (`mapapi_bundle_queued_total` counts the
+waits). The wait plus `BUNDLE_REQUEST_TIMEOUT` must stay under
+`HTTP_WRITE_TIMEOUT`. `BUNDLE_WORKERS` remains
 **16**, a global tile-read bound, not increased fanout. The overall
 `BUNDLE_REQUEST_TIMEOUT` (default 60s) covers both stages, including detached
 work. Subscriber writes have a 5s deadline so a stalled client cannot hold a
@@ -441,6 +447,7 @@ docker build -t streetcryptid-map-server .
 
 Runtime configuration is operational only (see `internal/httpapi`, `cmd/server`):
 `MARTIN_URL`, `BUNDLE_CACHE_DIR`, `BUNDLE_CACHE_MAX_BYTES`, `BUNDLE_MAX_BUILDS`,
+`BUNDLE_QUEUE_WAIT`,
 `BUNDLE_WORKERS`, `TILE_DATA_DIR`,
 `TILE_MANIFEST_URL`, `TILE_MANIFEST_PUBLIC_KEY_FILE`, `TILE_UPDATE_INTERVAL`, etc.
 The privacy constants are absent from configuration by design.

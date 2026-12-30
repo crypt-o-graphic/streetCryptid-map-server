@@ -99,6 +99,8 @@ spec:
               value: {{ .Values.api.bundleWorkers | quote }}
             - name: BUNDLE_MAX_BUILDS
               value: {{ .Values.api.bundleMaxBuilds | quote }}
+            - name: BUNDLE_QUEUE_WAIT
+              value: {{ .Values.api.bundleQueueWait | quote }}
             - name: BUNDLE_REQUEST_TIMEOUT
               value: {{ .Values.api.bundleRequestTimeout | quote }}
             - name: BUNDLE_MAX_BYTES

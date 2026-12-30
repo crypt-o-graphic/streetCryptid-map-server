@@ -114,6 +114,7 @@ func runServe(log *slog.Logger) error {
 		BundleSource:     bundleSource,
 		Terrain:          terrain,
 		BundleBuilds:     int(envInt64("BUNDLE_MAX_BUILDS", 1)),
+		BundleQueueWait:  envDuration("BUNDLE_QUEUE_WAIT", 15*time.Second),
 		BundleWorkers:    int(envInt64("BUNDLE_WORKERS", 16)),
 		BundleTimeout:    envDuration("BUNDLE_REQUEST_TIMEOUT", 60*time.Second),
 		RatePerSec:       envFloat("RATE_LIMIT_PER_SEC", 20),

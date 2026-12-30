@@ -52,6 +52,9 @@ api:
   # Operational runtime configuration only (no privacy constants).
   bundleWorkers: 16
   bundleMaxBuilds: 1          # bounded whole-bundle memory, independent of workers
+  # How long a bundle request waits for a build slot before 503 + Retry-After.
+  # bundleQueueWait + bundleRequestTimeout must stay under httpWriteTimeout.
+  bundleQueueWait: 15s
   bundleRequestTimeout: 60s
   bundleMaxBytes: 67108864     # 64 MiB decompressed cap
   httpReadTimeout: 15s

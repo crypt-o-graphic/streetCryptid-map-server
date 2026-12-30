@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/junephilip/streetcryptid-map-server/internal/cache"
@@ -40,7 +41,12 @@ type Config struct {
 	BundleWorkers    int
 	BundleTimeout    time.Duration
 	BundleBuilds     int // concurrent complete builds, not individual tile reads
-	BundleSource     TileSource
+	// BundleQueueWait is how long a request waits for a build slot before it is
+	// shed with 503 + Retry-After. Zero means the default; negative sheds at once.
+	BundleQueueWait time.Duration
+	// BundleQueue bounds how many requests may wait for a slot at one time.
+	BundleQueue  int
+	BundleSource TileSource
 	// Terrain is the optional DEM; nil answers 404 on every /terrain route.
 	Terrain *Terrain
 	// RatePerSec/Burst tune the per-client token bucket. Zero disables limits.
@@ -70,6 +76,7 @@ type Server struct {
 	log     *slog.Logger
 	workers chan struct{} // global concurrency bound across all bundle builds
 	builds  chan struct{}
+	queued  atomic.Int64 // requests waiting for a build slot
 	source  TileSource
 	stored  StoredTileSource // nil: v3 is unavailable (501)
 }
@@ -87,6 +94,12 @@ func New(cfg Config, client *martin.Client, c *cache.Cache) *Server {
 	}
 	if cfg.BundleBuilds <= 0 {
 		cfg.BundleBuilds = 1
+	}
+	if cfg.BundleQueueWait == 0 {
+		cfg.BundleQueueWait = 15 * time.Second
+	}
+	if cfg.BundleQueue <= 0 {
+		cfg.BundleQueue = 64
 	}
 	if cfg.BundleSource == nil {
 		cfg.BundleSource = client
@@ -114,6 +127,7 @@ func New(cfg Config, client *martin.Client, c *cache.Cache) *Server {
 	if c != nil {
 		m.registerGauge("mapapi_cache_bytes", func() float64 { return float64(c.Bytes()) })
 	}
+	m.registerGauge("mapapi_bundle_queued", func() float64 { return float64(s.queued.Load()) })
 	return s
 }
 
@@ -273,14 +287,46 @@ func (s *Server) stageKey(req privacy.BundleRequest) string {
 
 var errBuildBusy = errors.New("bundle build admission full")
 
-func (s *Server) admitted(build func() ([]byte, error)) ([]byte, error) {
+// acquireBuild takes one of the BundleBuilds slots, which bound how many whole
+// bundles are held in memory at once. A cold map region asks for several
+// bundles together and each build is short, so a busy slot is waited for: up to
+// BundleQueueWait, with at most BundleQueue requests waiting. Only past either
+// bound is the request shed (errBuildBusy, a 503 with Retry-After). The wait
+// does not follow the client's connection, for the reason a build does not:
+// identical requests share it, and the result is cached for the retry.
+func (s *Server) acquireBuild() (release func(), err error) {
+	release = func() { <-s.builds }
 	select {
 	case s.builds <- struct{}{}:
-		defer func() { <-s.builds }()
-		return build()
+		return release, nil
 	default:
+	}
+	if s.cfg.BundleQueueWait < 0 {
 		return nil, errBuildBusy
 	}
+	if s.queued.Add(1) > int64(s.cfg.BundleQueue) {
+		s.queued.Add(-1)
+		return nil, errBuildBusy
+	}
+	defer s.queued.Add(-1)
+	s.metrics.inc("mapapi_bundle_queued_total")
+	timer := time.NewTimer(s.cfg.BundleQueueWait)
+	defer timer.Stop()
+	select {
+	case s.builds <- struct{}{}:
+		return release, nil
+	case <-timer.C:
+		return nil, errBuildBusy
+	}
+}
+
+func (s *Server) admitted(build func() ([]byte, error)) ([]byte, error) {
+	release, err := s.acquireBuild()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return build()
 }
 
 // cachedStage reads a persisted stage. A missing or corrupt entry is a miss.
@@ -328,6 +374,9 @@ func (s *Server) buildError(w http.ResponseWriter, req privacy.BundleRequest, er
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBuildBusy) {
 		status = http.StatusServiceUnavailable
 		w.Header().Set("Retry-After", "2")
+	}
+	if errors.Is(err, errBuildBusy) {
+		s.metrics.inc("mapapi_bundle_shed_total")
 	}
 	http.Error(w, "bundle unavailable", status)
 }
@@ -395,13 +444,12 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	// When persistence is disabled/too small, count an in-memory transfer
 	// against the build budget so slow readers cannot retain unbounded bundles.
-	select {
-	case s.builds <- struct{}{}:
-		defer func() { <-s.builds }()
-	default:
-		s.buildError(w, req, errBuildBusy)
+	release, err := s.acquireBuild()
+	if err != nil {
+		s.buildError(w, req, err)
 		return
 	}
+	defer release()
 	s.bundleHeaders(w, etag, int64(len(data)))
 	if r.Method != http.MethodHead {
 		w.Write(data)
@@ -685,13 +733,12 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 		s.buildError(w, req, err)
 		return
 	}
-	select {
-	case s.builds <- struct{}{}:
-		defer func() { <-s.builds }()
-	default:
-		s.buildError(w, req, errBuildBusy)
+	release, err := s.acquireBuild()
+	if err != nil {
+		s.buildError(w, req, err)
 		return
 	}
+	defer release()
 	serveStreamContent(w, r, etag, bytes.NewReader(data))
 }
 
