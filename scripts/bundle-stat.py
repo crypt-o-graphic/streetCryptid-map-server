@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Measure an SCB2 or SCB3 bundle stream: stage sizes, per-tile distribution,
+"""Measure an SCB2, SCB3 or SCB4 bundle stream: stage sizes, per-tile distribution,
 and raw MVT bytes by layer. Standard library only.
 
-    python3 -I scripts/bundle-stat.py <file.scb2|file.scb3>
+    python3 -I scripts/bundle-stat.py <file.scb2|file.scb3|file.scb4>
     curl -sS https://HOST/planet/bundle/v2/164/357/14 -o /tmp/s.scb2 && python3 -I scripts/bundle-stat.py /tmp/s.scb2
 
 Use it before and after a format change to prove the byte savings are real.
@@ -115,7 +115,7 @@ def main(path):
             assert len(raw) == rawlen
             z, flags, tiles = split_scb1(raw)
             report_stage(f"SCB2 stage z{z}", clen, raw, flags, tiles)
-    elif magic == b"SCB3":
+    elif magic in (b"SCB3", b"SCB4"):
         nstages = struct.unpack(">I", data[16:20])[0]
         off = 20
         for _ in range(nstages):
@@ -124,8 +124,9 @@ def main(path):
             payload = data[off + 40 : off + 40 + plen]
             off += 40 + plen
             z, flags, tiles = split_scb1(payload)
-            name = {0: "full", 1: "structure", 2: "labels"}.get(part, str(part))
-            report_stage(f"SCB3 stage z{zoom} {name}", plen, payload, flags, tiles)
+            name = {0: "full", 1: "structure", 2: "labels", 3: "ground", 4: "buildings"}.get(part, str(part))
+            report_stage(f"{magic.decode()} stage z{zoom} {name}", plen, payload, flags, tiles)
+            print(f"    stream bytes through this stage: {off/1e6:.2f} MB")
     else:
         sys.exit(f"unknown magic {magic!r}")
     assert off == len(data), "trailing stream bytes"

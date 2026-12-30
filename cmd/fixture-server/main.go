@@ -1,5 +1,9 @@
 // Command fixture-server runs the production API against a tiny, empty PMTiles
 // archive for local cross-language conformance. It never accepts a public bind.
+//
+// With -replay it serves real tiles instead, read from SCB3 streams saved from
+// a server, so the v3 and v4 handlers can be benchmarked locally without the
+// planet archive. This command is not part of the production image.
 package main
 
 import (
@@ -26,14 +30,16 @@ import (
 	"github.com/junephilip/streetcryptid-map-server/internal/httpapi"
 	"github.com/junephilip/streetcryptid-map-server/internal/martin"
 	"github.com/junephilip/streetcryptid-map-server/internal/pmtiles"
+	"github.com/junephilip/streetcryptid-map-server/internal/replay"
 )
 
 func main() {
 	listen := flag.String("listen", "127.0.0.1:8089", "loopback address")
 	cacheDir := flag.String("cache-dir", "", "optional persistent fixture cache directory")
 	terrain := flag.String("terrain", "", "optional terrain.pmtiles (a bake_terrain.py output) to serve at /terrain")
+	replayDir := flag.String("replay", "", "development only: serve the tiles of the saved SCB3 streams (*.scb3) in this directory instead of the empty archive")
 	flag.Parse()
-	terrainPath = *terrain
+	terrainPath, replayPath = *terrain, *replayDir
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	if err := run(ctx, *listen, *cacheDir); err != nil {
@@ -42,8 +48,9 @@ func main() {
 	}
 }
 
-// terrainPath is the optional -terrain archive; set once from the flags.
-var terrainPath string
+// terrainPath is the optional -terrain archive and replayPath the optional
+// -replay directory; both are set once from the flags.
+var terrainPath, replayPath string
 
 func loopbackAddress(addr string) error {
 	host, _, err := net.SplitHostPort(addr)
@@ -94,7 +101,12 @@ func run(ctx context.Context, addr, cacheDir string) error {
 	go func() { done <- server.Serve(listener) }()
 	fmt.Printf("SCB2 fixture http://%s/planet/bundle/v2/164/357/11\n", listener.Addr())
 	fmt.Printf("SCB3 fixture http://%s/planet/bundle/v3/164/357/11\n", listener.Addr())
-	fmt.Printf("cache=%s; all fine tiles empty; production handler, PMTiles reader and cache\n", cacheDir)
+	fmt.Printf("SCB4 fixture http://%s/planet/bundle/v4/164/357/11\n", listener.Addr())
+	if replayPath == "" {
+		fmt.Printf("cache=%s; all fine tiles empty; production handler, PMTiles reader and cache\n", cacheDir)
+	} else {
+		fmt.Printf("cache=%s; DEVELOPMENT replay of saved streams; production handler and cache\n", cacheDir)
+	}
 	select {
 	case err := <-done:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -145,6 +157,23 @@ func newFixture(work, cacheDir string) (http.Handler, func(), error) {
 		w.WriteHeader(http.StatusNoContent)
 	}))
 	digest := sha256.Sum256(archive)
+	version, datasetDigest := "fixture-empty-v1", hex.EncodeToString(digest[:])
+	var source httpapi.TileSource = reader
+	if replayPath != "" {
+		// Development only: real tiles out of saved SCB3 streams. Anything the
+		// streams do not cover is empty. The digest of the streams stands in for
+		// the archive's, so a different set of streams is a different dataset.
+		saved := &replay.Source{}
+		if datasetDigest, err = saved.LoadDir(replayPath); err != nil {
+			reader.Close()
+			upstream.Close()
+			return nil, nil, err
+		}
+		version, source = "fixture-replay-v1", saved
+		for _, covered := range saved.Coverage() {
+			fmt.Printf("replay /planet/bundle/{v1,v2,v3,v4}/%s\n", covered)
+		}
+	}
 	client := martin.New(martin.Config{BaseURL: upstream.URL + "/planet"})
 	var terrain *httpapi.Terrain
 	var terrainReader *pmtiles.Reader
@@ -165,9 +194,9 @@ func newFixture(work, cacheDir string) (http.Handler, func(), error) {
 	s := httpapi.New(httpapi.Config{
 		Source:           "planet",
 		MartinCatalogURL: upstream.URL + "/catalog",
-		DatasetVersion:   "fixture-empty-v1",
-		DatasetDigest:    hex.EncodeToString(digest[:]),
-		BundleSource:     reader,
+		DatasetVersion:   version,
+		DatasetDigest:    datasetDigest,
+		BundleSource:     source,
 		Terrain:          terrain,
 	}, client, c)
 	return s.Handler(), func() {

@@ -5,6 +5,9 @@
 // partitioned into two tiles and concatenated back into a valid one. Split
 // walks only the top level of the tile and the top level of each layer; it
 // never re-encodes anything, so every output byte is a slice of the input.
+//
+// Slim (slim.go) is the one place a tile is re-encoded: it drops layers, keys
+// and nameless features the app does not read, for the v4 stream.
 package mvt
 
 import (
