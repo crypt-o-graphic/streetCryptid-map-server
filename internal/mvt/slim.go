@@ -6,7 +6,7 @@ import "encoding/binary"
 // namespace (scb4.CodecVersion): bump it whenever a list here or the way a
 // layer is re-encoded changes, so cached bundles and client resume journals
 // are replaced instead of mixed.
-const SlimRevision = "1"
+const SlimRevision = "2"
 
 // The rules follow what the app's decoder reads (ingest_layer and map_name in
 // modules/iroh-location/rust/src/mvt.rs, and tiles/mvt-mapping.ts). A key or
@@ -42,10 +42,16 @@ var SlimLayerKeys = map[string]map[string]bool{
 // SlimNamedOnlyLayers drop every feature that carries no name key.
 var SlimNamedOnlyLayers = map[string]bool{"poi": true}
 
+// SlimDropsFeatureIDs: a feature of a listed layer is sent without its id,
+// which the app's decoder skips. Revision 2 added this; ids were a tenth of
+// the ground stages and a sixth of the labels stage after gzip.
+const SlimDropsFeatureIDs = true
+
 const (
 	layerFeatureField = 2
 	layerKeyField     = 3
 	layerValueField   = 4
+	featureIDField    = 1
 	featureTagsField  = 2
 )
 
@@ -69,10 +75,10 @@ func (p Parts) Full() []byte {
 
 // Slim re-encodes a tile for the app: dropped layers are left out, the listed
 // layers keep only the listed keys (their keys and values tables are pruned
-// and renumbered in order of first use), and nameless features of
-// SlimNamedOnlyLayers are removed. Features keep their order, and every field
-// of a feature other than its tags (id, type, geometry) is copied byte for
-// byte. The output depends on the input alone. A layer left with no features
+// and renumbered in order of first use) and lose their feature ids, and
+// nameless features of SlimNamedOnlyLayers are removed. Features keep their
+// order, and every field of a feature other than its id and tags (type,
+// geometry) is copied byte for byte. The output depends on the input alone. A layer left with no features
 // is omitted. Any other top-level field goes to Ground, as in Split.
 func Slim(tile []byte) (Parts, error) {
 	var (
@@ -260,6 +266,9 @@ func slimLayer(layer []byte, keep map[string]bool, namedOnly bool) ([]byte, erro
 		for body := f.payload; len(body) > 0; {
 			ff, n, _ := nextField(body)
 			body = n
+			if ff.number == featureIDField && SlimDropsFeatureIDs {
+				continue
+			}
 			if ff.number != featureTagsField {
 				feature = append(feature, ff.raw...)
 				continue

@@ -19,7 +19,7 @@ strategy:
 
 image:
   # The custom Go API image built from this repository's Dockerfile (GHCR).
-  repository: ghcr.io/unrealjune/streetcryptid-map-server
+  repository: ghcr.io/crypt-o-graphic/streetcryptid-map-server
   tag: ""          # defaults to .Chart.AppVersion
   digest: ""       # if set, pinned by digest and overrides tag
   pullPolicy: IfNotPresent
@@ -150,7 +150,7 @@ tiles:
     # the same arguments as ghcr.io/onthegomap/planetiler, which still works
     # here but bakes no forest, rock or farmland below z7.
     image:
-      repository: ghcr.io/unrealjune/streetcryptid-planetiler
+      repository: ghcr.io/crypt-o-graphic/streetcryptid-planetiler
       tag: ""          # defaults to image.tag (same release), then .Chart.AppVersion
       pullPolicy: IfNotPresent
     # Planetiler --area (planet or a regional extract name, e.g. luxembourg).
@@ -219,7 +219,7 @@ tiles:
   terrainBake:
     enabled: false
     image:
-      repository: ghcr.io/unrealjune/streetcryptid-terrain-bake
+      repository: ghcr.io/crypt-o-graphic/streetcryptid-terrain-bake
       tag: ""          # defaults to image.tag (same release), then .Chart.AppVersion
       pullPolicy: IfNotPresent
     suspend: true

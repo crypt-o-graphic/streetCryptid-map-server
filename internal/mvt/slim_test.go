@@ -23,7 +23,11 @@ type testFeature struct {
 	tags map[string][]byte // insertion order does not matter: see order
 	keys []string          // the order the tags are written in
 	geom []byte
+	noID bool
 }
+
+// noID is a feature as a slimmed layer holds it: type and geometry alone.
+func noID(geom []byte) testFeature { return testFeature{geom: geom, noID: true} }
 
 func feat(id uint64, geom []byte, pairs ...any) testFeature {
 	f := testFeature{id: id, geom: geom, tags: map[string][]byte{}}
@@ -59,8 +63,10 @@ func fullLayer(name string, features ...testFeature) []byte {
 			tags = binary.AppendUvarint(tags, uint64(vi))
 		}
 		var body []byte
-		body = binary.AppendUvarint(body, 1<<3|wireVarint)
-		body = binary.AppendUvarint(body, f.id)
+		if !f.noID {
+			body = binary.AppendUvarint(body, 1<<3|wireVarint)
+			body = binary.AppendUvarint(body, f.id)
+		}
 		if len(tags) > 0 {
 			body = appendBytesField(body, featureTagsField, tags)
 		}
@@ -146,7 +152,7 @@ func TestSlimKeepsListedKeysAndGeometry(t *testing.T) {
 	}
 	all := append(append(bytes.Clone(p.Ground), p.Buildings...), p.Labels...)
 	type want struct {
-		id   uint64
+		id   uint64 // in the stored tile; never sent
 		geom []byte
 		tags []Tag
 	}
@@ -172,7 +178,7 @@ func TestSlimKeepsListedKeysAndGeometry(t *testing.T) {
 		used := map[string]bool{}
 		for i, w := range features {
 			f := l.Features[i]
-			if f.ID != w.id || !f.HasID || f.Type != 1 || !bytes.Equal(f.Geometry, w.geom) {
+			if f.HasID || f.Type != 1 || !bytes.Equal(f.Geometry, w.geom) {
 				t.Fatalf("%s feature %d changed: %+v", name, i, f)
 			}
 			got := l.TagsOf(f)
@@ -205,7 +211,7 @@ func TestSlimKeepsListedKeysAndGeometry(t *testing.T) {
 		t.Fatal("unlisted layer was re-encoded")
 	}
 	// Version and extent survive, in place around the features and tables.
-	water := fullLayer("water", feat(1, g3))
+	water := fullLayer("water", noID(g3))
 	if !bytes.HasPrefix(p.Ground, water) {
 		t.Fatalf("water layer %x, want %x", p.Ground[:len(water)], water)
 	}
@@ -284,6 +290,25 @@ func TestSlimOddTables(t *testing.T) {
 	}
 }
 
+func TestSlimDropsFeatureIDs(t *testing.T) {
+	// An id is dropped wherever it stands in the feature and however often;
+	// what is left is the stored bytes in the stored order.
+	var l []byte
+	l = appendBytesField(l, layerNameField, []byte("building"))
+	feature := append([]byte{0x18, 0x03, 0x08, 0x07}, appendBytesField(nil, 4, g3)...)
+	feature = append(feature, 0x08, 0xff, 0x01)
+	l = appendBytesField(l, layerFeatureField, feature)
+	p, err := Slim(appendBytesField(nil, tileLayersField, l))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := appendBytesField(nil, layerNameField, []byte("building"))
+	want = appendBytesField(want, layerFeatureField, append([]byte{0x18, 0x03}, appendBytesField(nil, 4, g3)...))
+	if !bytes.Equal(p.Buildings, appendBytesField(nil, tileLayersField, want)) {
+		t.Fatalf("got %x", p.Buildings)
+	}
+}
+
 func TestSlimRejectsMalformed(t *testing.T) {
 	bad := func(inner ...byte) []byte {
 		l := appendBytesField(nil, layerNameField, []byte("poi"))
@@ -324,14 +349,15 @@ func TestSlimRulesRevision(t *testing.T) {
 	set("name ", SlimNameKeys)
 	set("named-only ", SlimNamedOnlyLayers)
 	set("label ", LabelLayers)
+	set("feature ", map[string]bool{"id dropped": SlimDropsFeatureIDs})
 	for layer, keys := range SlimLayerKeys {
 		rules = append(rules, "layer "+layer)
 		set("key "+layer+" ", keys)
 	}
 	slices.Sort(rules)
 	digest := sha256.Sum256([]byte(strings.Join(rules, "\n")))
-	const want = "d97a84bc8c6687c9"
-	if got := hex.EncodeToString(digest[:8]); SlimRevision != "1" || got != want {
+	const want = "533b6f7c61fefca1"
+	if got := hex.EncodeToString(digest[:8]); SlimRevision != "2" || got != want {
 		t.Fatalf("slimming rules changed (digest %s): bump SlimRevision and update this test", got)
 	}
 }

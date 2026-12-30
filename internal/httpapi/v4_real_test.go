@@ -112,8 +112,8 @@ func TestV4RealTiles(t *testing.T) {
 }
 
 // checkSlimmedPart compares one v4 entry with the stored tile: the layers and
-// features that must be there are there, in order, with the same id, type and
-// geometry bytes and exactly the kept tags; nothing else is.
+// features that must be there are there, in order, with the same type and
+// geometry bytes, exactly the kept tags and no id; nothing else is.
 func checkSlimmedPart(t *testing.T, part scb4.Part, stored, got []byte, unlisted map[string]bool) {
 	t.Helper()
 	before, err := mvt.Inspect(stored)
@@ -189,8 +189,12 @@ func checkSlimmedPart(t *testing.T, part scb4.Part, stored, got []byte, unlisted
 		usedKeys, usedValues := map[string]bool{}, map[string]bool{}
 		for j, wf := range wl.features {
 			f := l.Features[j]
-			if f.ID != wf.f.ID || f.HasID != wf.f.HasID || f.Type != wf.f.Type || !bytes.Equal(f.Geometry, wf.f.Geometry) {
-				t.Fatalf("%s feature %d: id, type or geometry changed", l.Name, j)
+			if f.Type != wf.f.Type || !bytes.Equal(f.Geometry, wf.f.Geometry) {
+				t.Fatalf("%s feature %d: type or geometry changed", l.Name, j)
+			}
+			// A listed layer loses its ids; a layer sent as stored keeps them.
+			if wl.stored && (f.ID != wf.f.ID || f.HasID != wf.f.HasID) || !wl.stored && f.HasID {
+				t.Fatalf("%s feature %d: id %d (present %v), stored %d (%v)", l.Name, j, f.ID, f.HasID, wf.f.ID, wf.f.HasID)
 			}
 			tags := l.TagsOf(f)
 			if len(tags) != len(wf.tags) || len(f.Tags) != 2*len(tags) {
