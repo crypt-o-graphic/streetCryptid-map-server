@@ -34,6 +34,7 @@ type Cache struct {
 	mu       sync.Mutex
 	entries  map[string]*entry
 	total    int64
+	pending  int64 // bytes reserved by writes that have not been indexed yet
 	inflight map[string]*call
 }
 
@@ -188,35 +189,49 @@ func (c *Cache) Open(key string) (*Reader, error) {
 		return nil, os.ErrNotExist
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
 	e := c.entries[key]
 	if e == nil {
+		c.mu.Unlock()
 		return nil, os.ErrNotExist
+	}
+	// Pinned before the lock is dropped, so eviction cannot take the file while
+	// it is hashed. The hash runs unlocked: it reads the whole object, and under
+	// the lock every other hit and every write waited behind it.
+	e.readers++
+	c.mu.Unlock()
+	unpin := func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		e.readers--
 	}
 	path := filepath.Join(c.dir, fileFor(key))
 	f, checked, err := inspect(path)
 	if err != nil {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		e.readers--
 		if errors.Is(err, ErrCorrupt) || errors.Is(err, os.ErrNotExist) {
-			if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
-				return nil, removeErr
+			// Another reader may have dropped the same entry already.
+			if c.entries[key] == e {
+				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+					return nil, removeErr
+				}
+				delete(c.entries, key)
+				c.total -= e.Size
 			}
-			delete(c.entries, key)
-			c.total -= e.Size
 		}
 		return nil, err
 	}
 	now := time.Now()
 	if err := os.Chtimes(path, now, now); err != nil {
 		f.Close()
+		unpin()
 		return nil, err
 	}
+	c.mu.Lock()
 	e.lastUsed = now
-	e.readers++
-	return &Reader{SectionReader: io.NewSectionReader(f, checked.offset, checked.Size), file: f, release: func() {
-		c.mu.Lock()
-		defer c.mu.Unlock()
-		e.readers--
-	}}, nil
+	c.mu.Unlock()
+	return &Reader{SectionReader: io.NewSectionReader(f, checked.offset, checked.Size), file: f, release: unpin}, nil
 }
 
 // Get is for stage reuse; HTTP cache hits should use Open instead.
@@ -240,36 +255,72 @@ func (c *Cache) Get(key string) ([]byte, bool) {
 // Put commits a complete immutable value, syncing before the atomic rename.
 // Oversized objects and disabled persistence are intentionally not stored.
 func (c *Cache) Put(key string, data []byte) error {
-	if !c.enabled() || int64(len(data)) > c.maxBytes {
-		return nil
+	_, err := c.PutParts(key, [][]byte{data})
+	return err
+}
+
+// PutParts is Put for a value held as consecutive pieces, so a caller need not
+// join them. stored is false when the value was intentionally not stored.
+//
+// The file is written and synced without the lock: builds run in parallel, and
+// one large write under the lock stalled every other write and every hit. Its
+// bytes are reserved first, so writes in flight stay inside the byte budget.
+func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
+	var size int64
+	for _, p := range parts {
+		size += int64(len(p))
 	}
-	if len(data) > maxObjectBytes || key == "" {
-		return errors.New("cache: invalid object")
+	if !c.enabled() || size > c.maxBytes {
+		return false, nil
 	}
-	sum := sha256.Sum256(data)
-	e := &entry{Key: key, Size: int64(len(data)), Hash: hex.EncodeToString(sum[:]), lastUsed: time.Now()}
+	if size > maxObjectBytes || key == "" {
+		return false, errors.New("cache: invalid object")
+	}
+	h := sha256.New()
+	for _, p := range parts {
+		h.Write(p)
+	}
+	e := &entry{Key: key, Size: size, Hash: hex.EncodeToString(h.Sum(nil)), lastUsed: time.Now()}
 	meta, err := json.Marshal(e)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if len(meta) > 4096 {
-		return errors.New("cache: key too long")
+		return false, errors.New("cache: key too long")
+	}
+	// Same namespace always denotes the same bytes, never replace an open file.
+	exists := func() (bool, error) {
+		if old := c.entries[key]; old != nil {
+			if old.Hash != e.Hash {
+				return true, errors.New("cache: immutable key collision")
+			}
+			return true, nil
+		}
+		return false, nil
 	}
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	// Same namespace always denotes the same bytes, never replace an open file.
-	if old := c.entries[key]; old != nil {
-		if old.Hash != e.Hash {
-			return errors.New("cache: immutable key collision")
-		}
-		return nil
+	if found, err := exists(); found {
+		c.mu.Unlock()
+		return err == nil, err
 	}
 	if err := c.evictLocked(e.Size); err != nil {
-		return err
+		c.mu.Unlock()
+		return false, err
 	}
+	c.pending += e.Size
+	c.mu.Unlock()
+	reserved := true
+	defer func() {
+		if reserved {
+			c.mu.Lock()
+			c.pending -= e.Size
+			c.mu.Unlock()
+		}
+	}()
+
 	f, err := os.CreateTemp(c.dir, ".bundle-")
 	if err != nil {
-		return err
+		return false, err
 	}
 	tmp := f.Name()
 	defer func() {
@@ -284,30 +335,41 @@ func (c *Cache) Put(key string, data []byte) error {
 	if err == nil {
 		_, err = f.Write(meta)
 	}
-	if err == nil {
-		_, err = f.Write(data)
+	for _, p := range parts {
+		if err == nil {
+			_, err = f.Write(p)
+		}
 	}
 	if err == nil {
 		err = f.Sync()
 	}
 	closeErr := f.Close()
 	if err != nil {
-		return err
+		return false, err
 	}
 	if closeErr != nil {
-		return closeErr
+		return false, closeErr
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.pending -= e.Size
+	reserved = false
+	// The same value may have been written by another caller meanwhile.
+	if found, err := exists(); found {
+		return err == nil, err
 	}
 	if err := os.Rename(tmp, filepath.Join(c.dir, fileFor(key))); err != nil {
-		return err
+		return false, err
 	}
 	c.entries[key] = e
 	c.total += e.Size
-	return nil
+	return true, nil
 }
 
 func (c *Cache) evictLocked(incoming int64) error {
 	all := make([]*entry, 0, len(c.entries))
-	available := c.maxBytes - c.total
+	available := c.maxBytes - c.total - c.pending
 	for _, e := range c.entries {
 		if e.readers == 0 {
 			all = append(all, e)
@@ -319,7 +381,7 @@ func (c *Cache) evictLocked(incoming int64) error {
 	}
 	sort.Slice(all, func(i, j int) bool { return all[i].lastUsed.Before(all[j].lastUsed) })
 	for _, e := range all {
-		if c.total+incoming <= c.maxBytes && len(c.entries) < maxEntries {
+		if c.total+c.pending+incoming <= c.maxBytes && len(c.entries) < maxEntries {
 			break
 		}
 		if err := os.Remove(filepath.Join(c.dir, fileFor(e.Key))); err != nil && !errors.Is(err, os.ErrNotExist) {

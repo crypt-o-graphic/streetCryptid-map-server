@@ -38,12 +38,18 @@ func (s *Server) handleBundleV3(w http.ResponseWriter, r *http.Request) {
 		header:    scb3.Header(req),
 		stages:    len(stages),
 		maxBytes:  scb3.MaxStreamBytes,
-		frame: func(ctx context.Context, i int) ([]byte, error) {
+		frame: func(ctx context.Context, i int) ([][]byte, error) {
 			payload, err := s.v3Stage(ctx, stages[i], spare)
 			if err != nil {
 				return nil, err
 			}
-			return scb3.Frame(stages[i], payload)
+			// Prefix and payload stay two pieces: a dense z14 stage is tens of
+			// megabytes, and a framed copy doubled what a build held.
+			prefix, err := scb3.FramePrefix(stages[i], payload)
+			if err != nil {
+				return nil, err
+			}
+			return [][]byte{prefix, payload}, nil
 		},
 	})
 }
@@ -228,14 +234,20 @@ func inflateStored(stored []byte, gzipped bool) ([]byte, error) {
 		return nil, fmt.Errorf("stored tile gzip: %w", err)
 	}
 	defer zr.Close()
-	raw, err := io.ReadAll(io.LimitReader(zr, mvt.MaxTileBytes+1))
-	if err != nil {
+	// A gzip member ends with its inflated size. Sizing the buffer from it
+	// replaces ReadAll's regrowth, which allocated each tile several times
+	// over; it is only a hint, and the bound below is still what is enforced.
+	var buf bytes.Buffer
+	if hint := int(binary.LittleEndian.Uint32(stored[len(stored)-4:])); len(stored) >= 18 && hint <= mvt.MaxTileBytes {
+		buf.Grow(hint + bytes.MinRead)
+	}
+	if _, err := buf.ReadFrom(io.LimitReader(zr, mvt.MaxTileBytes+1)); err != nil {
 		return nil, fmt.Errorf("stored tile gzip: %w", err)
 	}
-	if len(raw) > mvt.MaxTileBytes {
+	if buf.Len() > mvt.MaxTileBytes {
 		return nil, mvt.ErrTooLarge
 	}
-	return raw, nil
+	return buf.Bytes(), nil
 }
 
 // gzipWriters reuses compressor state across the 512 members of a z14 split.

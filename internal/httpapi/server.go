@@ -12,11 +12,13 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/junephilip/streetcryptid-map-server/internal/cache"
@@ -29,6 +31,12 @@ import (
 // TileBundleMediaType is the SCB1 response content type, matching the app.
 const TileBundleMediaType = "application/vnd.streetcryptid.tile-bundle"
 
+// DefaultBundleBuilds is how many whole bundles are built at once. A build
+// holds its bundle in memory, so this is sized with the memory limit: 24 of the
+// densest z14 builds measured (TestBuildCost, Tokyo) peak at 2.2 GiB of heap as
+// v3 and 3.9 GiB as v1 or v2, and nearly every real build is a hundredth of it.
+const DefaultBundleBuilds = 24
+
 // Config configures the HTTP API. It carries operational values only; the
 // privacy constants live in package privacy and are not reachable from here.
 type Config struct {
@@ -40,14 +48,23 @@ type Config struct {
 	BundleWorkers    int
 	BundleTimeout    time.Duration
 	BundleBuilds     int // concurrent complete builds, not individual tile reads
-	BundleSource     TileSource
+	// BundleQueueWait is how long a request waits for a build slot before it is
+	// shed with 503 + Retry-After. Zero means the default; negative sheds at once.
+	BundleQueueWait time.Duration
+	// BundleQueue bounds how many requests may wait for a slot at one time.
+	BundleQueue  int
+	BundleSource TileSource
 	// Terrain is the optional DEM; nil answers 404 on every /terrain route.
 	Terrain *Terrain
 	// RatePerSec/Burst tune the per-client token bucket. Zero disables limits.
 	RatePerSec float64
 	Burst      float64
-	Logger     *slog.Logger
-	Now        func() time.Time
+	// TrustedProxies are the proxies in front of the API. A request whose socket
+	// peer is one of them is rate limited by the client address that proxy
+	// reported; any other peer is its own client, whatever headers it sends.
+	TrustedProxies []netip.Prefix
+	Logger         *slog.Logger
+	Now            func() time.Time
 }
 
 // TileSource returns transfer-decoded MVT or nil for a known-empty tile.
@@ -70,6 +87,7 @@ type Server struct {
 	log     *slog.Logger
 	workers chan struct{} // global concurrency bound across all bundle builds
 	builds  chan struct{}
+	queued  atomic.Int64 // requests waiting for a build slot
 	source  TileSource
 	stored  StoredTileSource // nil: v3 is unavailable (501)
 }
@@ -86,7 +104,13 @@ func New(cfg Config, client *martin.Client, c *cache.Cache) *Server {
 		cfg.BundleTimeout = 60 * time.Second
 	}
 	if cfg.BundleBuilds <= 0 {
-		cfg.BundleBuilds = 1
+		cfg.BundleBuilds = DefaultBundleBuilds
+	}
+	if cfg.BundleQueueWait == 0 {
+		cfg.BundleQueueWait = 15 * time.Second
+	}
+	if cfg.BundleQueue <= 0 {
+		cfg.BundleQueue = 64
 	}
 	if cfg.BundleSource == nil {
 		cfg.BundleSource = client
@@ -114,6 +138,7 @@ func New(cfg Config, client *martin.Client, c *cache.Cache) *Server {
 	if c != nil {
 		m.registerGauge("mapapi_cache_bytes", func() float64 { return float64(c.Bytes()) })
 	}
+	m.registerGauge("mapapi_bundle_queued", func() float64 { return float64(s.queued.Load()) })
 	return s
 }
 
@@ -186,7 +211,7 @@ func (s *Server) handleCoarse(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.limiter != nil && !s.limiter.allow(clientIP(r), 1) {
+	if s.limiter != nil && !s.limiter.allow(s.clientKey(r), 1) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
@@ -260,7 +285,7 @@ func (s *Server) bundleRequest(w http.ResponseWriter, r *http.Request) (privacy.
 	}
 
 	cost := float64(uint(1) << uint(tz-privacy.PrivacyAnchorZoom)) // 2,4,8,16
-	if s.limiter != nil && !s.limiter.allow(clientIP(r), cost) {
+	if s.limiter != nil && !s.limiter.allow(s.clientKey(r), cost) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return privacy.BundleRequest{}, false
 	}
@@ -273,14 +298,46 @@ func (s *Server) stageKey(req privacy.BundleRequest) string {
 
 var errBuildBusy = errors.New("bundle build admission full")
 
-func (s *Server) admitted(build func() ([]byte, error)) ([]byte, error) {
+// acquireBuild takes one of the BundleBuilds slots, which bound how many whole
+// bundles are held in memory at once. A cold map region asks for several
+// bundles together and each build is short, so a busy slot is waited for: up to
+// BundleQueueWait, with at most BundleQueue requests waiting. Only past either
+// bound is the request shed (errBuildBusy, a 503 with Retry-After). The wait
+// does not follow the client's connection, for the reason a build does not:
+// identical requests share it, and the result is cached for the retry.
+func (s *Server) acquireBuild() (release func(), err error) {
+	release = func() { <-s.builds }
 	select {
 	case s.builds <- struct{}{}:
-		defer func() { <-s.builds }()
-		return build()
+		return release, nil
 	default:
+	}
+	if s.cfg.BundleQueueWait < 0 {
 		return nil, errBuildBusy
 	}
+	if s.queued.Add(1) > int64(s.cfg.BundleQueue) {
+		s.queued.Add(-1)
+		return nil, errBuildBusy
+	}
+	defer s.queued.Add(-1)
+	s.metrics.inc("mapapi_bundle_queued_total")
+	timer := time.NewTimer(s.cfg.BundleQueueWait)
+	defer timer.Stop()
+	select {
+	case s.builds <- struct{}{}:
+		return release, nil
+	case <-timer.C:
+		return nil, errBuildBusy
+	}
+}
+
+func (s *Server) admitted(build func() ([]byte, error)) ([]byte, error) {
+	release, err := s.acquireBuild()
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+	return build()
 }
 
 // cachedStage reads a persisted stage. A missing or corrupt entry is a miss.
@@ -328,6 +385,9 @@ func (s *Server) buildError(w http.ResponseWriter, req privacy.BundleRequest, er
 	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, errBuildBusy) {
 		status = http.StatusServiceUnavailable
 		w.Header().Set("Retry-After", "2")
+	}
+	if errors.Is(err, errBuildBusy) {
+		s.metrics.inc("mapapi_bundle_shed_total")
 	}
 	http.Error(w, "bundle unavailable", status)
 }
@@ -395,13 +455,12 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	}
 	// When persistence is disabled/too small, count an in-memory transfer
 	// against the build budget so slow readers cannot retain unbounded bundles.
-	select {
-	case s.builds <- struct{}{}:
-		defer func() { <-s.builds }()
-	default:
-		s.buildError(w, req, errBuildBusy)
+	release, err := s.acquireBuild()
+	if err != nil {
+		s.buildError(w, req, err)
 		return
 	}
+	defer release()
 	s.bundleHeaders(w, etag, int64(len(data)))
 	if r.Method != http.MethodHead {
 		w.Write(data)
@@ -548,12 +607,16 @@ func (s *Server) handleBundleV2(w http.ResponseWriter, r *http.Request) {
 		header:    scb2.Header(req),
 		stages:    len(stages),
 		maxBytes:  scb2.MaxStreamBytes,
-		frame: func(ctx context.Context, i int) ([]byte, error) {
+		frame: func(ctx context.Context, i int) ([][]byte, error) {
 			gz, err := s.stage(ctx, stages[i])
 			if err != nil {
 				return nil, err
 			}
-			return scb2.Frame(stages[i], gz)
+			frame, err := scb2.Frame(stages[i], gz)
+			if err != nil {
+				return nil, err
+			}
+			return [][]byte{frame}, nil
 		},
 	})
 }
@@ -566,7 +629,8 @@ type streamSpec struct {
 	header    []byte
 	stages    int
 	maxBytes  int
-	frame     func(ctx context.Context, i int) ([]byte, error)
+	// frame returns one frame as consecutive pieces, which are never joined.
+	frame func(ctx context.Context, i int) ([][]byte, error)
 }
 
 // serveStream serves a complete cached stream with Range support, or builds it
@@ -605,8 +669,11 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 		return s.admitted(func() ([]byte, error) {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.cfg.BundleTimeout)
 			defer cancel()
-			var out bytes.Buffer
-			out.Write(spec.header)
+			// The stream is kept as its pieces (header, then each frame's), and
+			// is sent and stored piece by piece: joined, a dense z14 stream cost
+			// a build its whole size again, twice while the buffer grew.
+			out := [][]byte{spec.header}
+			size := len(spec.header)
 			for i := range spec.stages {
 				frame, err := spec.frame(ctx, i)
 				if err != nil {
@@ -615,10 +682,17 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				if out.Len()+len(frame) > spec.maxBytes {
+				chunk := frame
+				if i == 0 {
+					chunk = append([][]byte{spec.header}, frame...)
+				}
+				for _, piece := range frame {
+					size += len(piece)
+				}
+				if size > spec.maxBytes {
 					return nil, errors.New("bundle stream exceeds bound")
 				}
-				out.Write(frame)
+				out = append(out, frame...)
 				if progressive && !writeFailed {
 					streamed = true
 					controller := http.NewResponseController(w)
@@ -627,12 +701,12 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 						s.log.Warn("stream deadline failed", "err", err)
 						writeFailed = true
 					}
-					chunk := frame
-					if i == 0 {
-						chunk = out.Bytes()
-					}
 					if !writeFailed {
-						_, err = w.Write(chunk)
+						for _, piece := range chunk {
+							if _, err = w.Write(piece); err != nil {
+								break
+							}
+						}
 						if err == nil {
 							err = controller.Flush()
 						}
@@ -654,10 +728,15 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := s.cache.Put(key, out.Bytes()); err != nil {
+			stored, err := s.cache.PutParts(key, out)
+			if err != nil {
 				return nil, fmt.Errorf("persist stream: %w", err)
 			}
-			return out.Bytes(), nil
+			if stored {
+				// Served from the file; nobody needs the bytes in memory.
+				return nil, nil
+			}
+			return bytes.Join(out, nil), nil
 		})
 	})
 	if err != nil {
@@ -685,13 +764,17 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 		s.buildError(w, req, err)
 		return
 	}
-	select {
-	case s.builds <- struct{}{}:
-		defer func() { <-s.builds }()
-	default:
+	if data == nil {
+		// Stored, and evicted again before it could be opened.
 		s.buildError(w, req, errBuildBusy)
 		return
 	}
+	release, err := s.acquireBuild()
+	if err != nil {
+		s.buildError(w, req, err)
+		return
+	}
+	defer release()
 	serveStreamContent(w, r, etag, bytes.NewReader(data))
 }
 

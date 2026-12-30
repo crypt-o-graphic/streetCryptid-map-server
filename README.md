@@ -240,13 +240,70 @@ as two) and complete SCB3 files the same way. All copies count toward the same
 LRU budget. Oversized individual cache objects
 and explicitly disabled persistence still allow uncached responses.
 
-`BUNDLE_MAX_BUILDS` defaults to **1**, bounding whole-build working sets across
-both versions; overload returns 503 with Retry-After. `BUNDLE_WORKERS` remains
-**16**, a global tile-read bound, not increased fanout. The overall
-`BUNDLE_REQUEST_TIMEOUT` (default 60s) covers both stages, including detached
-work. Subscriber writes have a 5s deadline so a stalled client cannot hold a
-build indefinitely. The chart gives the API a 1 GiB memory limit; increasing
-build admission requires budgeting memory for additional complete stages.
+`BUNDLE_MAX_BUILDS` defaults to **24**: that many whole bundles are built at
+once, across all versions. A request that finds every slot busy waits for one,
+up to `BUNDLE_QUEUE_WAIT` (default 15s, at most 64 waiting); past either bound
+the answer is 503 with `Retry-After`, and `mapapi_bundle_shed_total` counts it
+(`mapapi_bundle_queued_total` counts the waits, `mapapi_bundle_queued` is the
+queue now). The wait plus `BUNDLE_REQUEST_TIMEOUT` (default 60s, covering every
+stage, including detached work) must stay under `HTTP_WRITE_TIMEOUT`.
+`BUNDLE_WORKERS` remains **16**, a global bound on tile reads and the per-tile
+work done with them, not increased fanout. Subscriber writes have a 5s deadline
+so a stalled client cannot hold a build indefinitely.
+
+#### Sizing
+
+A build holds its bundle in memory, so the build limit and the memory limit
+move together. `TestBuildCost` measures it from real tiles (save three v3
+streams of a dense anchor and point `MAPAPI_COST_STREAMS` at them; the test's
+comment has the commands). Tokyo's densest anchor, one build, Go 1.26 on Apple
+silicon:
+
+| Bundle | Response | v3 heap | v1 heap | v2 heap | CPU |
+| --- | --- | --- | --- | --- | --- |
+| z11 | 0.3 MB | 0.5 MB | 3 MB | 4 MB | ~0.01 core-s |
+| z12 | 1.4 MB | 3 MB | 11 MB | 17 MB | 0.01 (v3) to 0.06 core-s |
+| z14 | 39 MB | 97 MB live, 184 MB with default GC | 168 / 194 MB | 190 / 374 MB | 1.5 to 4 core-s |
+
+Twenty-four of that z14 build at once, with 8 cores and a 4 GiB heap limit,
+peaked at 2.2 GiB as v3 and 3.9 GiB as v1 or v2, in 13 to 19 s. Nearly every
+real build is a z11 or z12 at a hundredth of that.
+
+The chart therefore gives the API **6 GiB** and **8 CPUs** (limits; it requests
+1 GiB and half a core). The server sets its Go heap limit to four fifths of the
+container limit, which the chart passes as `MEMORY_LIMIT_BYTES` (4.8 GiB here;
+an explicit `GOMEMLIMIT` wins), so the collector works harder near the limit
+instead of the kernel killing the pod. `GOMAXPROCS` follows the CPU limit by
+itself (Go 1.25+). v3 is the cheap path: it copies stored tiles instead of
+inflating and recompressing the bundle, never joins a stream's frames in
+memory, and its z14 split is spread over the tile workers; a v1 or v2 z14 build
+is one core of gzip for seconds. To raise `BUNDLE_MAX_BUILDS`, add about 165 MB
+of memory limit per build, and a core per three.
+
+The disk cache is safe at this parallelism: files are written and synced
+outside its lock, with their bytes reserved first so writes in flight stay in
+the budget, and a hit's integrity hash runs outside it too. Its **4 GiB** budget
+holds about fifty dense z14 anchors (a stream and its stages are both kept);
+raise `api.cache.maxBytes` and the PVC together for a larger fleet.
+
+`RATE_LIMIT_PER_SEC`/`RATE_LIMIT_BURST` are per client. Behind an ingress the
+socket peer is the ingress, so set `TRUSTED_PROXY_CIDRS` (`api.trustedProxyCIDRs`)
+to the proxies' addresses: a request from one of them is limited by the last
+`X-Forwarded-For` address that is not itself a trusted proxy. Left empty, every
+user behind the ingress shares its buckets. A peer that is not listed is never
+believed about who it is.
+
+#### Replicas
+
+The chart runs **one** replica (`replicaCount` is pinned to 1 in the schema,
+with `Recreate`), and that is not only the cache: the planet and terrain
+archives sit on a ReadWriteOnce volume that the updater and importer write.
+Nothing in the API itself is shared between requests except the cache and the
+rate-limit buckets, both per pod, so more replicas need only storage: each pod
+its own cache volume (bundles are deterministic, so separate caches are
+correct, just colder), and the archives on a volume every pod can read
+(ReadOnlyMany or ReadWriteMany, or a copy per pod from a StatefulSet). Rate
+limits would then be per pod. There is no HPA template.
 
 The local reader supports PMTiles **v3 MVT**, internal and tile compression
 **none/gzip**, Hilbert IDs, root/leaf directories, sparse entries and RLE.
@@ -441,6 +498,7 @@ docker build -t streetcryptid-map-server .
 
 Runtime configuration is operational only (see `internal/httpapi`, `cmd/server`):
 `MARTIN_URL`, `BUNDLE_CACHE_DIR`, `BUNDLE_CACHE_MAX_BYTES`, `BUNDLE_MAX_BUILDS`,
+`BUNDLE_QUEUE_WAIT`, `TRUSTED_PROXY_CIDRS`, `MEMORY_LIMIT_BYTES`,
 `BUNDLE_WORKERS`, `TILE_DATA_DIR`,
 `TILE_MANIFEST_URL`, `TILE_MANIFEST_PUBLIC_KEY_FILE`, `TILE_UPDATE_INTERVAL`, etc.
 The privacy constants are absent from configuration by design.

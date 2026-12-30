@@ -22,6 +22,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"syscall"
@@ -105,6 +106,14 @@ func runServe(log *slog.Logger) error {
 		defer terrainReader.Close()
 	}
 
+	trusted, err := httpapi.ParseTrustedProxies(os.Getenv("TRUSTED_PROXY_CIDRS"))
+	if err != nil {
+		return err
+	}
+	if limit := goMemoryLimit(os.Getenv("GOMEMLIMIT"), envInt64("MEMORY_LIMIT_BYTES", 0)); limit > 0 {
+		debug.SetMemoryLimit(limit)
+		log.Info("go memory limit set from the container limit", "bytes", limit)
+	}
 	srv := httpapi.New(httpapi.Config{
 		MartinBaseURL:    martinURL,
 		MartinCatalogURL: catalogURL,
@@ -113,7 +122,9 @@ func runServe(log *slog.Logger) error {
 		DatasetDigest:    strings.ToLower(dataset.SHA256),
 		BundleSource:     bundleSource,
 		Terrain:          terrain,
-		BundleBuilds:     int(envInt64("BUNDLE_MAX_BUILDS", 1)),
+		BundleBuilds:     int(envInt64("BUNDLE_MAX_BUILDS", httpapi.DefaultBundleBuilds)),
+		TrustedProxies:   trusted,
+		BundleQueueWait:  envDuration("BUNDLE_QUEUE_WAIT", 15*time.Second),
 		BundleWorkers:    int(envInt64("BUNDLE_WORKERS", 16)),
 		BundleTimeout:    envDuration("BUNDLE_REQUEST_TIMEOUT", 60*time.Second),
 		RatePerSec:       envFloat("RATE_LIMIT_PER_SEC", 20),
@@ -396,6 +407,18 @@ func envFloat(key string, def float64) float64 {
 		}
 	}
 	return def
+}
+
+// goMemoryLimit is the Go heap limit for a container limited to containerBytes:
+// four fifths of it, so the collector works harder as the limit nears instead
+// of the kernel killing the pod. The rest is for what the heap limit does not
+// count closely (goroutine stacks, the runtime, file pages held under load).
+// An explicit GOMEMLIMIT wins, and no container limit means no heap limit.
+func goMemoryLimit(explicit string, containerBytes int64) int64 {
+	if explicit != "" || containerBytes <= 0 {
+		return 0
+	}
+	return containerBytes / 5 * 4
 }
 
 func lastSegment(u string) string {

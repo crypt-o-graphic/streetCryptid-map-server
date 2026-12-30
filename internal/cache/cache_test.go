@@ -3,8 +3,11 @@ package cache
 import (
 	"bytes"
 	"errors"
+	"fmt"
+	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -281,5 +284,63 @@ func TestDisabledCache(t *testing.T) {
 	out, err := c.Do("k", func() ([]byte, error) { return []byte("built"), nil })
 	if err != nil || string(out) != "built" {
 		t.Fatalf("Do failed: %q %v", out, err)
+	}
+}
+
+// Writes run in parallel now, so the budget has to hold while they are in
+// flight, and a value written twice at once is stored once.
+func TestParallelPutsStayInsideBudget(t *testing.T) {
+	const budget = 64 << 10
+	dir := t.TempDir()
+	c, err := New(dir, budget)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var wg sync.WaitGroup
+	for i := range 48 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			key := fmt.Sprintf("k%d", i%32) // some keys are written twice
+			half := bytes.Repeat([]byte{byte(i % 32)}, 4<<10)
+			if _, err := c.PutParts(key, [][]byte{half, half}); err != nil && !errors.Is(err, ErrPinned) {
+				t.Errorf("put %s: %v", key, err)
+			}
+			if f, err := c.Open(key); err == nil {
+				data, readErr := io.ReadAll(f)
+				f.Close()
+				if readErr != nil || len(data) != 8<<10 || data[0] != byte(i%32) {
+					t.Errorf("read %s: %d bytes, %v", key, len(data), readErr)
+				}
+			}
+			if n := c.Bytes(); n > budget {
+				t.Errorf("cache holds %d bytes, budget %d", n, budget)
+			}
+		}()
+	}
+	wg.Wait()
+	c.mu.Lock()
+	pending := c.pending
+	c.mu.Unlock()
+	if pending != 0 {
+		t.Fatalf("%d bytes still reserved", pending)
+	}
+	files, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var onDisk int64
+	for _, f := range files {
+		info, err := f.Info()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.HasPrefix(f.Name(), ".bundle-") {
+			t.Fatalf("temporary file left behind: %s", f.Name())
+		}
+		onDisk += info.Size()
+	}
+	if onDisk > budget+int64(len(files))*4104 {
+		t.Fatalf("%d bytes on disk for a %d byte budget", onDisk, budget)
 	}
 }
