@@ -8,3 +8,4 @@
 *.golden text eol=lf
 *.scb2 binary
 *.scb3 binary
+*.scb4 binary

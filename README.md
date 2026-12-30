@@ -38,6 +38,7 @@ Ingress / Service (only :8080)
 | `GET` | `/planet/bundle/v1/{x10}/{y10}/{tileZoom}` | 11–14 | Returns the complete descendant set as one SCB1 bundle. |
 | `GET`/`HEAD` | `/planet/bundle/v2/{x10}/{y10}/{tileZoom}` | 11–14 | Progressive SCB2 stages; complete cached representations support byte ranges. |
 | `GET`/`HEAD` | `/planet/bundle/v3/{x10}/{y10}/{tileZoom}` | 11–14 | Progressive SCB3: per-tile gzip entries, z14 split into structure and labels stages; byte ranges as v2. |
+| `GET`/`HEAD` | `/planet/bundle/v4/{x10}/{y10}/{tileZoom}` | 11–14 | Progressive SCB4: v3's framing over slimmed tiles, ground before buildings and labels; byte ranges as v2. |
 | `GET`/`HEAD` | `/terrain/{z}/{x}/{y}` | 0–10 | One Terrarium WebP DEM tile (204 over open sea). **404 above z10**, and on every terrain route when no terrain archive is installed. |
 | `GET` | `/terrain/bundle/v1/{x10}/{y10}/{tileZoom}` | 11–12 | Every DEM tile under the z10 anchor as one SCB1 bundle (raw entries, each an image). |
 | `GET` | `/livez` `/readyz` `/metrics` | — | Health + Prometheus metrics (metrics is cluster-internal). |
@@ -213,7 +214,95 @@ Fixtures for **10/164/357** with every descendant empty:
 (three stages), with `.json` companions holding each stage payload and its
 SHA-256 as hex. The fixture server returns them byte for byte; the golden test
 regenerates them only with `UPDATE_SCB3_FIXTURE=1`. `scripts/bundle-stat.py`
-reports stage, tile and per-layer sizes for any SCB2 or SCB3 stream.
+reports stage, tile and per-layer sizes for any SCB2, SCB3 or SCB4 stream.
+
+### Progressive SCB4
+
+V4 is served alongside v1, v2 and v3, whose responses, ETags and cache keys
+are unchanged. It is SCB3 in every respect not listed here: request validation
+(fixed z10 anchor and requested zoom, nothing else), response headers, Range /
+If-Range / 416 behaviour, progressive flushing, build admission and queueing,
+the 20-byte header and 40-byte frame prefix layouts, the SCB1 payload with
+gzip-member entries (flags `0x01`), and the rule that only a complete stream is
+cached. The media type is `application/vnd.streetcryptid.tile-stream4`; the
+header's magic is ASCII `SCB4` and its version byte is `4`.
+
+It exists because a dense z14 stream spends most of its bytes on things the
+map does not need first, or at all. Central Tokyo (anchor 909/403) is 41.0 MB
+as v3, and streets, water and parks at street zoom are complete only after
+28.2 MB. As v4 it is 34.7 MB, and they are complete after 10.0 MB.
+
+**Stages.** The list depends only on the requested zoom:
+
+| Requested zoom | Stages, in order (zoom, part) |
+| --- | --- |
+| 11, 12, 13 | (z, 0 full) |
+| 14 | (13, 3 ground), (14, 3 ground), (14, 4 buildings), (14, 2 labels) |
+
+| Part | Name | Layers of the slimmed tile |
+| --- | --- | --- |
+| 0 | full | every layer except `building`: the ground layers, then the label layers |
+| 2 | labels | `poi`, `housenumber` (`mvt.LabelLayers`, as v3's labels part) |
+| 3 | ground | every layer except `building`, `poi`, `housenumber` |
+| 4 | buildings | `building` only |
+
+Part `1` (v3's structure) is not used. Every stage holds every descendant of
+its zoom in the same row-major order; a tile with no layers in a part is the
+empty sentinel. Buildings are sent at z14 only: the bake merges them below
+that, and the app does not draw them. Concatenating the inflated ground,
+buildings and labels entries of one tile gives a valid tile with all three.
+The stream is capped at `4 * (64 MiB + 40) + 20` bytes.
+
+**Slimming.** Every tile is re-encoded (`mvt.Slim`) before it is split:
+
+- The layers `boundary`, `water_name` and `aerodrome_label` are left out.
+- In the layers below, a feature keeps only the listed keys, plus the name
+  keys `name`, `name:en`, `name_en`, `name:latin`, `name_int` wherever they
+  occur. The layer's keys and values tables are pruned to what is still
+  referenced and renumbered in order of first use.
+
+  | Layer | Keys kept besides names |
+  | --- | --- |
+  | `transportation` | `class`, `subclass` |
+  | `transportation_name`, `landcover`, `landuse`, `aeroway` | `class` |
+  | `place` | `class`, `rank` |
+  | `poi` | `class`, `subclass`, `rank` |
+  | `mountain_peak` | `class`, `rank`, `ele`, `ele_ft`, `customary_ft` |
+  | `housenumber` | `housenumber` |
+  | `building`, `water`, `waterway`, `park` | none |
+
+- A `poi` feature with none of the name keys is removed.
+- A layer left with no features is omitted. A layer not named above is sent
+  as stored.
+
+Nothing else changes. Features keep their order, and a feature's id, type and
+geometry are the stored bytes; so are a layer's name, extent and version, and
+each kept value. The lists are what the app's decoder reads (`ingest_layer`
+and `map_name` in its `mvt.rs`); a key or layer the app starts to read must be
+added here first. The output depends on the stored tile alone, so a rebuild is
+byte-identical.
+
+**ETag and cache namespace.** The strong ETag is the quoted string
+
+```
+v4-scb1gz-go1.26-r1-slim<N>:<release>:<archive sha256>:10:<x10>:<y10>:<zoom>
+```
+
+where `<N>` is `mvt.SlimRevision` (now `1`). Changing any list above, or how a
+layer is re-encoded, requires a new revision, which replaces every cached
+stream and makes a client's saved prefix fail its `If-Range` (a full 200)
+instead of being joined to bytes made under other rules. A test pins the lists
+to the revision. `mapapi_bundle_v4_total` counts v4 requests.
+
+On a cold z14 GET the header and the z13 ground are flushed before z14 is
+read; the three z14 parts come from one pass over the 256 tiles, are flushed
+in order, and are cached as separate stages.
+
+Fixtures: `testdata/scb4-z11-empty.scb4` and `testdata/scb4-z14-empty.scb4`
+(10/164/357, every descendant empty; `.json` companions as for v3) lock the
+framing, and `testdata/mvt-slim-sample.json` holds one raw tile with a layer
+of every kind beside its ground, buildings, labels and full parts, as hex.
+Regenerate them only with `UPDATE_SCB4_FIXTURE=1`.
 
 ### Persistent cache and bounded builds
 
@@ -236,7 +325,8 @@ has a 100,000-entry cap to bound tiny-file overhead.
 V1 and v2 reuse complete gzipped SCB1 stage caches; complete SCB2 files also
 include the stage bytes so cache-hit transfers and ranges need only one file.
 V3 caches its own stages (gzip-entry SCB1; the z14 structure and labels parts
-as two) and complete SCB3 files the same way. All copies count toward the same
+as two) and complete SCB3 files the same way, and v4 does the same under its own
+namespace (one stage per part). All copies count toward the same
 LRU budget. Oversized individual cache objects
 and explicitly disabled persistence still allow uncached responses.
 
@@ -266,7 +356,11 @@ silicon:
 | z14 | 39 MB | 97 MB live, 184 MB with default GC | 168 / 194 MB | 190 / 374 MB | 1.5 to 4 core-s |
 
 Twenty-four of that z14 build at once, with 8 cores and a 4 GiB heap limit,
-peaked at 2.2 GiB as v3 and 3.9 GiB as v1 or v2, in 13 to 19 s. Nearly every
+peaked at 2.2 GiB as v3 and 3.9 GiB as v1 or v2, in 13 to 19 s. A v4 build
+costs what a v3 z14 build does: every tile is inflated, re-encoded and
+compressed again, on the tile workers. The same Tokyo z14 is 34.7 MB, 1.5
+core-s and the same peak heap as v3, alone and 24 at once; a v4 z11 to z13 is
+no longer a copy of stored tiles (z12: 0.05 core-s against under 0.01). Nearly every
 real build is a z11 or z12 at a hundredth of that.
 
 The chart therefore gives the API **6 GiB** and **8 CPUs** (limits; it requests
@@ -545,7 +639,8 @@ internal/privacy      compile-time boundary, XYZ validation, descendant math
 internal/scb1         strict SCB1 encoder + size accounting
 internal/scb2         progressive framing + raw stage integrity + golden fixture
 internal/scb3         SCB3 framing (gzip-entry stages, z14 layer split) + golden fixtures
-internal/mvt          MVT layer split (structure / labels) without re-encoding
+internal/scb4         SCB4 framing (ground / buildings / labels stages) + golden fixtures
+internal/mvt          MVT layer split without re-encoding (v3); slimming re-encode (v4)
 internal/pmtiles      bounded direct PMTiles v3 file reader + directory LRU
 internal/martin       bounded localhost Martin client
 internal/cache        disk LRU bundle cache + in-flight dedup
@@ -554,5 +649,5 @@ internal/tilesync     signed manifest, resumable download, releases, updater, k8
 helm/                 chart (API + private Martin + bootstrap + updater)
 scripts/              bake / publish / verify (workstation/CI)
 terrain/              Copernicus DEM → Terrarium WebP PMTiles bake (Python + GDAL image)
-scripts/bundle-stat.py  stage / tile / layer size report for SCB2 and SCB3 streams
+scripts/bundle-stat.py  stage / tile / layer size report for SCB2, SCB3 and SCB4 streams
 ```

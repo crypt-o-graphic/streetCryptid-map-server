@@ -89,7 +89,7 @@ type Server struct {
 	builds  chan struct{}
 	queued  atomic.Int64 // requests waiting for a build slot
 	source  TileSource
-	stored  StoredTileSource // nil: v3 is unavailable (501)
+	stored  StoredTileSource // nil: v3 and v4 are unavailable (501)
 }
 
 // New wires a server. workers bounds total concurrent upstream reads.
@@ -151,6 +151,8 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("OPTIONS /planet/bundle/v2/{x10}/{y10}/{tileZoom}", s.handleBundleOptions)
 	mux.HandleFunc("GET /planet/bundle/v3/{x10}/{y10}/{tileZoom}", s.handleBundleV3)
 	mux.HandleFunc("OPTIONS /planet/bundle/v3/{x10}/{y10}/{tileZoom}", s.handleBundleOptions)
+	mux.HandleFunc("GET /planet/bundle/v4/{x10}/{y10}/{tileZoom}", s.handleBundleV4)
+	mux.HandleFunc("OPTIONS /planet/bundle/v4/{x10}/{y10}/{tileZoom}", s.handleBundleOptions)
 	mux.HandleFunc("GET /terrain/bundle/v1/{x10}/{y10}/{tileZoom}", s.handleTerrainBundle)
 	mux.HandleFunc("GET /terrain/{z}/{x}/{y}", s.handleTerrainCoarse)
 	mux.HandleFunc("HEAD /terrain/{z}/{x}/{y}", s.handleTerrainCoarse)
