@@ -642,7 +642,7 @@ semver tags on git tags `v*` (plus `sha-<commit>`), so a cluster running Flux
 `ImagePolicy`/`ImageUpdateAutomation` can auto-bump to new semver releases.
 
 ```
-docker pull ghcr.io/unrealjune/streetcryptid-map-server:<semver>
+docker pull ghcr.io/crypt-o-graphic/streetcryptid-map-server:<semver>
 ```
 
 ## Contributing
