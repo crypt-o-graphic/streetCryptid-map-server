@@ -230,7 +230,8 @@ header's magic is ASCII `SCB4` and its version byte is `4`.
 It exists because a dense z14 stream spends most of its bytes on things the
 map does not need first, or at all. Central Tokyo (anchor 909/403) is 41.0 MB
 as v3, and streets, water and parks at street zoom are complete only after
-28.2 MB. As v4 it is 34.7 MB, and they are complete after 10.0 MB.
+28.2 MB. As v4 it is 32.1 MB, and they are complete after 9.0 MB (ground
+2.21 + 6.76 MB, buildings 15.06 MB, labels 8.02 MB).
 
 **Stages.** The list depends only on the requested zoom:
 
@@ -271,11 +272,14 @@ The stream is capped at `4 * (64 MiB + 40) + 20` bytes.
   | `housenumber` | `housenumber` |
   | `building`, `water`, `waterway`, `park` | none |
 
+- A feature of any layer above is sent without its id (revision 2). The app
+  does not read ids, and they were a tenth of the ground stages and a sixth
+  of the labels stage after gzip.
 - A `poi` feature with none of the name keys is removed.
 - A layer left with no features is omitted. A layer not named above is sent
   as stored.
 
-Nothing else changes. Features keep their order, and a feature's id, type and
+Nothing else changes. Features keep their order, and a feature's type and
 geometry are the stored bytes; so are a layer's name, extent and version, and
 each kept value. The lists are what the app's decoder reads (`ingest_layer`
 and `map_name` in its `mvt.rs`); a key or layer the app starts to read must be
@@ -288,7 +292,7 @@ byte-identical.
 v4-scb1gz-go1.26-r1-slim<N>:<release>:<archive sha256>:10:<x10>:<y10>:<zoom>
 ```
 
-where `<N>` is `mvt.SlimRevision` (now `1`). Changing any list above, or how a
+where `<N>` is `mvt.SlimRevision` (now `2`; `1` kept feature ids). Changing any list above, or how a
 layer is re-encoded, requires a new revision, which replaces every cached
 stream and makes a client's saved prefix fail its `If-Range` (a full 200)
 instead of being joined to bytes made under other rules. A test pins the lists
@@ -376,7 +380,7 @@ silicon:
 Twenty-four of that z14 build at once, with 8 cores and a 4 GiB heap limit,
 peaked at 2.2 GiB as v3 and 3.9 GiB as v1 or v2, in 13 to 19 s. A v4 build
 costs what a v3 z14 build does: every tile is inflated, re-encoded and
-compressed again, on the tile workers. The same Tokyo z14 is 34.7 MB, 1.5
+compressed again, on the tile workers. The same Tokyo z14 is 32.1 MB, 1.5
 core-s and the same peak heap as v3, alone and 24 at once; a v4 z11 to z13 is
 no longer a copy of stored tiles (z12: 0.05 core-s against under 0.01). Nearly every
 real build is a z11 or z12 at a hundredth of that.

@@ -135,7 +135,7 @@ func TestStages(t *testing.T) {
 		}
 	}
 	// The slimming rules revision is in the namespace.
-	if CodecVersion != "v4-scb1gz-go1.26-r1-slim1" || MediaType != "application/vnd.streetcryptid.tile-stream4" {
+	if CodecVersion != "v4-scb1gz-go1.26-r1-slim2" || MediaType != "application/vnd.streetcryptid.tile-stream4" {
 		t.Fatal(CodecVersion, MediaType)
 	}
 }
