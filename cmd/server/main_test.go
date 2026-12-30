@@ -108,3 +108,20 @@ func TestActiveDatasetFailsClosed(t *testing.T) {
 		t.Fatal("header/manifest mismatch accepted")
 	}
 }
+
+func TestGoMemoryLimitFollowsContainerLimit(t *testing.T) {
+	const gib = int64(1) << 30
+	for _, tc := range []struct {
+		explicit  string
+		container int64
+		want      int64
+	}{
+		{"", 6 * gib, 6 * gib / 5 * 4}, // the chart's 6Gi: 4.8 GiB of heap
+		{"", 0, 0},                     // no container limit: leave the runtime alone
+		{"3GiB", 6 * gib, 0},           // an explicit GOMEMLIMIT wins
+	} {
+		if got := goMemoryLimit(tc.explicit, tc.container); got != tc.want {
+			t.Errorf("goMemoryLimit(%q, %d) = %d, want %d", tc.explicit, tc.container, got, tc.want)
+		}
+	}
+}

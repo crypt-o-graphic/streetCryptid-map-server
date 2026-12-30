@@ -51,7 +51,10 @@ api:
   port: 8080
   # Operational runtime configuration only (no privacy constants).
   bundleWorkers: 16
-  bundleMaxBuilds: 1          # bounded whole-bundle memory, independent of workers
+  # Whole bundles built at once. Each holds its bundle in memory, so this and
+  # resources.limits.memory move together: 24 of the densest z14 builds measured
+  # peak at 2.2 GiB of heap as v3 and 3.9 GiB as v1/v2 (README, "Sizing").
+  bundleMaxBuilds: 24
   # How long a bundle request waits for a build slot before 503 + Retry-After.
   # bundleQueueWait + bundleRequestTimeout must stay under httpWriteTimeout.
   bundleQueueWait: 15s
@@ -62,17 +65,27 @@ api:
   httpIdleTimeout: 60s
   rateLimitPerSec: 20
   rateLimitBurst: 120
+  # Comma-separated CIDRs of the proxies in front of the API (the ingress
+  # controller's pod network, and any proxy in front of that). Requests from
+  # them are rate limited by the X-Forwarded-For client instead of by the
+  # proxy's own address. Empty: every request is limited by its socket peer,
+  # which behind an ingress means all users share the ingress pods' buckets.
+  trustedProxyCIDRs: ""
   cache:
     # Persistent, checksummed SCB1 stages and complete SCB2 representations.
     dir: /cache
     maxBytes: 4294967296        # 4 GiB payload budget
+  # Sized for bundleMaxBuilds: 24. The Go heap limit is set by the server to
+  # four fifths of limits.memory (4.8 GiB here), above the 3.9 GiB the worst 24
+  # builds need. A dense z14 build is 3-5 core-seconds of gzip, so 24 of them
+  # take 15-20 s on 8 cores; GOMAXPROCS follows limits.cpu.
   resources:
     requests:
-      cpu: 100m
-      memory: 128Mi
-    limits:
-      cpu: "1"
+      cpu: 500m
       memory: 1Gi
+    limits:
+      cpu: "8"
+      memory: 6Gi
 
 # --- Tile data: bootstrap + updater -----------------------------------------
 tiles:

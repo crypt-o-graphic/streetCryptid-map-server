@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -29,6 +30,12 @@ import (
 
 // TileBundleMediaType is the SCB1 response content type, matching the app.
 const TileBundleMediaType = "application/vnd.streetcryptid.tile-bundle"
+
+// DefaultBundleBuilds is how many whole bundles are built at once. A build
+// holds its bundle in memory, so this is sized with the memory limit: 24 of the
+// densest z14 builds measured (TestBuildCost, Tokyo) peak at 2.2 GiB of heap as
+// v3 and 3.9 GiB as v1 or v2, and nearly every real build is a hundredth of it.
+const DefaultBundleBuilds = 24
 
 // Config configures the HTTP API. It carries operational values only; the
 // privacy constants live in package privacy and are not reachable from here.
@@ -52,8 +59,12 @@ type Config struct {
 	// RatePerSec/Burst tune the per-client token bucket. Zero disables limits.
 	RatePerSec float64
 	Burst      float64
-	Logger     *slog.Logger
-	Now        func() time.Time
+	// TrustedProxies are the proxies in front of the API. A request whose socket
+	// peer is one of them is rate limited by the client address that proxy
+	// reported; any other peer is its own client, whatever headers it sends.
+	TrustedProxies []netip.Prefix
+	Logger         *slog.Logger
+	Now            func() time.Time
 }
 
 // TileSource returns transfer-decoded MVT or nil for a known-empty tile.
@@ -93,7 +104,7 @@ func New(cfg Config, client *martin.Client, c *cache.Cache) *Server {
 		cfg.BundleTimeout = 60 * time.Second
 	}
 	if cfg.BundleBuilds <= 0 {
-		cfg.BundleBuilds = 1
+		cfg.BundleBuilds = DefaultBundleBuilds
 	}
 	if cfg.BundleQueueWait == 0 {
 		cfg.BundleQueueWait = 15 * time.Second
@@ -200,7 +211,7 @@ func (s *Server) handleCoarse(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.limiter != nil && !s.limiter.allow(clientIP(r), 1) {
+	if s.limiter != nil && !s.limiter.allow(s.clientKey(r), 1) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
@@ -274,7 +285,7 @@ func (s *Server) bundleRequest(w http.ResponseWriter, r *http.Request) (privacy.
 	}
 
 	cost := float64(uint(1) << uint(tz-privacy.PrivacyAnchorZoom)) // 2,4,8,16
-	if s.limiter != nil && !s.limiter.allow(clientIP(r), cost) {
+	if s.limiter != nil && !s.limiter.allow(s.clientKey(r), cost) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return privacy.BundleRequest{}, false
 	}
@@ -596,12 +607,16 @@ func (s *Server) handleBundleV2(w http.ResponseWriter, r *http.Request) {
 		header:    scb2.Header(req),
 		stages:    len(stages),
 		maxBytes:  scb2.MaxStreamBytes,
-		frame: func(ctx context.Context, i int) ([]byte, error) {
+		frame: func(ctx context.Context, i int) ([][]byte, error) {
 			gz, err := s.stage(ctx, stages[i])
 			if err != nil {
 				return nil, err
 			}
-			return scb2.Frame(stages[i], gz)
+			frame, err := scb2.Frame(stages[i], gz)
+			if err != nil {
+				return nil, err
+			}
+			return [][]byte{frame}, nil
 		},
 	})
 }
@@ -614,7 +629,8 @@ type streamSpec struct {
 	header    []byte
 	stages    int
 	maxBytes  int
-	frame     func(ctx context.Context, i int) ([]byte, error)
+	// frame returns one frame as consecutive pieces, which are never joined.
+	frame func(ctx context.Context, i int) ([][]byte, error)
 }
 
 // serveStream serves a complete cached stream with Range support, or builds it
@@ -653,8 +669,11 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 		return s.admitted(func() ([]byte, error) {
 			ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), s.cfg.BundleTimeout)
 			defer cancel()
-			var out bytes.Buffer
-			out.Write(spec.header)
+			// The stream is kept as its pieces (header, then each frame's), and
+			// is sent and stored piece by piece: joined, a dense z14 stream cost
+			// a build its whole size again, twice while the buffer grew.
+			out := [][]byte{spec.header}
+			size := len(spec.header)
 			for i := range spec.stages {
 				frame, err := spec.frame(ctx, i)
 				if err != nil {
@@ -663,10 +682,17 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}
-				if out.Len()+len(frame) > spec.maxBytes {
+				chunk := frame
+				if i == 0 {
+					chunk = append([][]byte{spec.header}, frame...)
+				}
+				for _, piece := range frame {
+					size += len(piece)
+				}
+				if size > spec.maxBytes {
 					return nil, errors.New("bundle stream exceeds bound")
 				}
-				out.Write(frame)
+				out = append(out, frame...)
 				if progressive && !writeFailed {
 					streamed = true
 					controller := http.NewResponseController(w)
@@ -675,12 +701,12 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 						s.log.Warn("stream deadline failed", "err", err)
 						writeFailed = true
 					}
-					chunk := frame
-					if i == 0 {
-						chunk = out.Bytes()
-					}
 					if !writeFailed {
-						_, err = w.Write(chunk)
+						for _, piece := range chunk {
+							if _, err = w.Write(piece); err != nil {
+								break
+							}
+						}
 						if err == nil {
 							err = controller.Flush()
 						}
@@ -702,10 +728,15 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 			if err := ctx.Err(); err != nil {
 				return nil, err
 			}
-			if err := s.cache.Put(key, out.Bytes()); err != nil {
+			stored, err := s.cache.PutParts(key, out)
+			if err != nil {
 				return nil, fmt.Errorf("persist stream: %w", err)
 			}
-			return out.Bytes(), nil
+			if stored {
+				// Served from the file; nobody needs the bytes in memory.
+				return nil, nil
+			}
+			return bytes.Join(out, nil), nil
 		})
 	})
 	if err != nil {
@@ -731,6 +762,11 @@ func (s *Server) serveStream(w http.ResponseWriter, r *http.Request, req privacy
 		return
 	} else if !errors.Is(err, os.ErrNotExist) {
 		s.buildError(w, req, err)
+		return
+	}
+	if data == nil {
+		// Stored, and evicted again before it could be opened.
+		s.buildError(w, req, errBuildBusy)
 		return
 	}
 	release, err := s.acquireBuild()

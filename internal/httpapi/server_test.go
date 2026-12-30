@@ -90,6 +90,7 @@ func newTestServer(t *testing.T, f *fakeMartin) *Server {
 		Source:           "planet",
 		DatasetVersion:   "test-v1",
 		BundleWorkers:    8,
+		BundleBuilds:     1, // admission tests rely on one slot; others set their own
 	}, c, cch)
 }
 

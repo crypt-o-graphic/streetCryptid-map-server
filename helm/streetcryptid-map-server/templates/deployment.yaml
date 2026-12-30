@@ -115,6 +115,14 @@ spec:
               value: {{ .Values.api.rateLimitPerSec | quote }}
             - name: RATE_LIMIT_BURST
               value: {{ .Values.api.rateLimitBurst | quote }}
+            - name: TRUSTED_PROXY_CIDRS
+              value: {{ .Values.api.trustedProxyCIDRs | quote }}
+            # The server sets its Go heap limit to four fifths of this.
+            - name: MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: map-api
+                  resource: limits.memory
           livenessProbe:
             httpGet:
               path: /livez

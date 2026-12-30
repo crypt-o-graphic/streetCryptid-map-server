@@ -79,6 +79,17 @@ func Header(req privacy.BundleRequest) []byte {
 // Frame validates the stage payload before framing it, so a malformed cached
 // stage can never be promoted into a complete stream.
 func Frame(stage Stage, payload []byte) ([]byte, error) {
+	prefix, err := FramePrefix(stage, payload)
+	if err != nil {
+		return nil, err
+	}
+	return append(prefix, payload...), nil
+}
+
+// FramePrefix validates the stage payload like Frame and returns only the
+// frame's 40-byte prefix. The frame is the prefix followed by the payload, so
+// a server can send and store the two without copying a large stage.
+func FramePrefix(stage Stage, payload []byte) ([]byte, error) {
 	if stage.Part > PartLabels {
 		return nil, fmt.Errorf("scb3: invalid part %d", stage.Part)
 	}
@@ -89,11 +100,10 @@ func Frame(stage Stage, payload []byte) ([]byte, error) {
 		return nil, err
 	}
 	hash := sha256.Sum256(payload)
-	frame := make([]byte, FrameBytes+len(payload))
-	binary.BigEndian.PutUint32(frame, uint32(len(payload)))
-	frame[4] = byte(stage.Req.TileZoom)
-	frame[5] = byte(stage.Part)
-	copy(frame[8:], hash[:])
-	copy(frame[FrameBytes:], payload)
-	return frame, nil
+	prefix := make([]byte, FrameBytes)
+	binary.BigEndian.PutUint32(prefix, uint32(len(payload)))
+	prefix[4] = byte(stage.Req.TileZoom)
+	prefix[5] = byte(stage.Part)
+	copy(prefix[8:], hash[:])
+	return prefix, nil
 }

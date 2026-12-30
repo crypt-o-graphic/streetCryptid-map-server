@@ -24,10 +24,12 @@ func TestChartCacheWiring(t *testing.T) {
 		for _, want := range []string{
 			"BUNDLE_CACHE_MAX_BYTES\n              value: \"4294967296\"",
 			"BUNDLE_MAX_BYTES\n              value: \"67108864\"",
-			"BUNDLE_MAX_BUILDS\n              value: \"1\"",
+			"BUNDLE_MAX_BUILDS\n              value: \"24\"",
+			"BUNDLE_QUEUE_WAIT\n              value: \"15s\"",
+			"MEMORY_LIMIT_BYTES\n              valueFrom:\n                resourceFieldRef:\n                  containerName: map-api\n                  resource: limits.memory",
 			"TILE_DATA_DIR\n              value: \"/data\"",
 			"mountPath: /data\n              readOnly: true",
-			"memory: 1Gi",
+			"cpu: \"8\"\n              memory: 6Gi",
 		} {
 			if !strings.Contains(text, want) {
 				t.Errorf("missing rendered config %q", want)

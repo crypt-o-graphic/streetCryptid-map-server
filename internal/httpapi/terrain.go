@@ -73,7 +73,7 @@ func (s *Server) handleTerrainCoarse(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
-	if s.limiter != nil && !s.limiter.allow(clientIP(r), 1) {
+	if s.limiter != nil && !s.limiter.allow(s.clientKey(r), 1) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
@@ -136,7 +136,7 @@ func (s *Server) handleTerrainBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Same cost as a planet bundle of this depth.
-	if s.limiter != nil && !s.limiter.allow(clientIP(r), float64(uint(1)<<uint(req.TileZoom-privacy.PrivacyAnchorZoom))) {
+	if s.limiter != nil && !s.limiter.allow(s.clientKey(r), float64(uint(1)<<uint(req.TileZoom-privacy.PrivacyAnchorZoom))) {
 		http.Error(w, "rate limited", http.StatusTooManyRequests)
 		return
 	}
