@@ -112,12 +112,15 @@ tiles:
         cpu: 250m
         memory: 128Mi
   bootstrap:
+    # Hashes the whole planet on every start. It uses the extra cores only when
+    # the volume delivers more than one core can hash (README, "Checking the
+    # planet"); on a 1 Gbit/s link it needs less than one.
     resources:
       requests:
         cpu: 100m
         memory: 128Mi
       limits:
-        cpu: "1"
+        cpu: "4"
         memory: 512Mi
 
   # --- In-cluster planet bake (option C) ------------------------------------

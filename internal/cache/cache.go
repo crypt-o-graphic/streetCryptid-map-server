@@ -17,12 +17,22 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 // maxObjectBytes admits the largest stream: three SCB3 frames (SCB2 has two).
 const maxObjectBytes = 3*(65*1024*1024+40) + 20
 const maxEntries = 100000
+
+// startupChecks is how many bundles New checks at once. The cache is a network
+// volume, where one file at a time mostly waits for round trips. More than this
+// was no faster there (tilesync's hashReads).
+const startupChecks = 8
+
+// readBufs hold what verify reads. Its reads are large for the same reason:
+// most bundles then need one or two, not one per 32 KiB.
+var readBufs = sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
 
 var ErrDisabled = errors.New("cache: persistence disabled")
 var ErrCorrupt = errors.New("cache: corrupt entry")
@@ -82,6 +92,7 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 	if err != nil {
 		return nil, err
 	}
+	var names []string
 	for _, file := range files {
 		name := file.Name()
 		if file.IsDir() {
@@ -94,13 +105,12 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 			}
 			continue
 		}
-		if !strings.HasSuffix(name, ".bundle") {
-			continue
+		if strings.HasSuffix(name, ".bundle") {
+			names = append(names, name)
 		}
-		f, e, err := inspect(filepath.Join(dir, name))
-		if err == nil {
-			err = f.Close()
-		}
+	}
+	for i, r := range checkAll(dir, names) {
+		name, e, err := names[i], r.entry, r.err
 		if err != nil {
 			if !errors.Is(err, ErrCorrupt) {
 				return nil, err
@@ -118,6 +128,32 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 		return nil, err
 	}
 	return c, nil
+}
+
+type checked struct {
+	entry *entry
+	err   error
+}
+
+// checkAll verifies the named files, startupChecks at a time, and returns the
+// results in the order of names.
+func checkAll(dir string, names []string) []checked {
+	results := make([]checked, len(names))
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(startupChecks, len(names)) {
+		wg.Go(func() {
+			for i := int(next.Add(1)) - 1; i < len(names); i = int(next.Add(1)) - 1 {
+				f, e, err := inspect(filepath.Join(dir, names[i]))
+				if err == nil {
+					err = f.Close()
+				}
+				results[i] = checked{e, err}
+			}
+		})
+	}
+	wg.Wait()
+	return results
 }
 
 func (c *Cache) enabled() bool { return c.dir != "" && c.maxBytes > 0 }
@@ -172,7 +208,10 @@ func verify(f *os.File) (*entry, error) {
 		return nil, ErrCorrupt
 	}
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	buf := readBufs.Get().(*[]byte)
+	defer readBufs.Put(buf)
+	// Only the Reader: File.WriteTo would ignore buf and read 32 KiB at a time.
+	if _, err := io.CopyBuffer(h, struct{ io.Reader }{f}, *buf); err != nil {
 		return nil, err
 	}
 	if hex.EncodeToString(h.Sum(nil)) != e.Hash {

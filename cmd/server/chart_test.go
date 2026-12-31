@@ -30,6 +30,7 @@ func TestChartCacheWiring(t *testing.T) {
 			"TILE_DATA_DIR\n              value: \"/data\"",
 			"mountPath: /data\n              readOnly: true",
 			"cpu: \"8\"\n              memory: 6Gi",
+			"cpu: \"4\"\n              memory: 512Mi", // the bootstrap hashes on every core
 		} {
 			if !strings.Contains(text, want) {
 				t.Errorf("missing rendered config %q", want)

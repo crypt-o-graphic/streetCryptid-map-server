@@ -99,6 +99,74 @@ func TestCorruptionRestartAndLiveRead(t *testing.T) {
 	}
 }
 
+// The files are checked side by side, so each result must reach its own entry.
+func TestStartupChecksEveryBundle(t *testing.T) {
+	const files = 5*startupChecks + 3
+	dir := t.TempDir()
+	c, err := New(dir, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	value := func(i int) []byte { return bytes.Repeat([]byte{byte(i)}, 1000+i) }
+	var kept int64
+	for i := range files {
+		key := fmt.Sprint(i)
+		if err := c.Put(key, value(i)); err != nil {
+			t.Fatal(err)
+		}
+		if i%7 != 0 {
+			kept += int64(len(value(i)))
+			continue
+		}
+		path := filepath.Join(dir, fileFor(key))
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw[len(raw)-1] ^= 1
+		if err := os.WriteFile(path, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, err := New(dir, 1<<30)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if restored.Bytes() != kept {
+		t.Errorf("restored %d bytes, want %d", restored.Bytes(), kept)
+	}
+	for i := range files {
+		got, ok := restored.Get(fmt.Sprint(i))
+		if damaged := i%7 == 0; ok == damaged || (ok && !bytes.Equal(got, value(i))) {
+			t.Errorf("bundle %d: damaged %v, restored %v, %d bytes", i, damaged, ok, len(got))
+		}
+	}
+}
+
+func TestStartupReportsUnreadableBundle(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 * startupChecks {
+		if err := c.Put(fmt.Sprint(i), []byte("payload")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// A dangling link opens as "no such file": an IO failure, not corruption.
+	path := filepath.Join(dir, fileFor("3"))
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, "gone"), path); err != nil {
+		t.Skip("no symlinks here")
+	}
+	if _, err := New(dir, 1<<20); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("got %v, want the open error", err)
+	}
+}
+
 func fmtBool(b bool) string {
 	if b {
 		return "restart"

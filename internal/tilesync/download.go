@@ -2,8 +2,6 @@ package tilesync
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"fmt"
 	"io"
 	"net/http"
@@ -111,32 +109,8 @@ func (d *Downloader) DownloadArtifact(ctx context.Context, m *Manifest, partPath
 	if start+written != m.Size {
 		return fmt.Errorf("download: size %d != manifest %d", start+written, m.Size)
 	}
-	return verifyDigest(partPath, m)
-}
-
-// verifyDigest streams the file and checks its size and SHA-256 against m.
-func verifyDigest(path string, m *Manifest) error {
-	f, err := os.Open(path)
-	if err != nil {
-		return err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return err
-	}
-	if fi.Size() != m.Size {
-		return fmt.Errorf("verify: size %d != manifest %d", fi.Size(), m.Size)
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return err
-	}
-	got := hex.EncodeToString(h.Sum(nil))
-	if !strings.EqualFold(got, m.SHA256) {
-		return fmt.Errorf("verify: sha256 %s != manifest %s", got, m.SHA256)
-	}
-	return nil
+	_, err = verifyDigest(partPath, m)
+	return err
 }
 
 func dirOf(path string) string {

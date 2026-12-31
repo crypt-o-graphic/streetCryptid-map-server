@@ -2,8 +2,6 @@ package tilesync
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -63,7 +61,7 @@ func (s *Store) ImportLocalRelease(pmtilesPath, version string) (*Manifest, erro
 	if err != nil {
 		return nil, fmt.Errorf("import: read pmtiles: %w", err)
 	}
-	size, sha, err := hashFile(pmtilesPath)
+	sums, err := hashFile(pmtilesPath, true)
 	if err != nil {
 		return nil, err
 	}
@@ -79,8 +77,8 @@ func (s *Store) ImportLocalRelease(pmtilesPath, version string) (*Manifest, erro
 		SchemaVersion: SchemaVersion,
 		Version:       version,
 		URL:           "local:planet",
-		SHA256:        sha,
-		Size:          size,
+		SHA256:        sums.SHA256,
+		Size:          sums.Size,
 		MinZoom:       info.MinZoom,
 		MaxZoom:       info.MaxZoom,
 		TileSchema:    schema,
@@ -110,23 +108,6 @@ func (s *Store) ImportLocalRelease(pmtilesPath, version string) (*Manifest, erro
 		return nil, fmt.Errorf("import: post-write validation failed: %w", err)
 	}
 	return m, nil
-}
-
-func hashFile(path string) (int64, string, error) {
-	f, err := os.Open(path)
-	if err != nil {
-		return 0, "", err
-	}
-	defer f.Close()
-	fi, err := f.Stat()
-	if err != nil {
-		return 0, "", err
-	}
-	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
-		return 0, "", err
-	}
-	return fi.Size(), hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // moveOrCopy renames src to dst, falling back to a streaming copy when the two
