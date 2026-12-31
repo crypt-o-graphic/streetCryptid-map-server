@@ -10,10 +10,12 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -265,31 +267,56 @@ func TestResumableDownload(t *testing.T) {
 }
 
 func TestPruneRetainsReleases(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	as := newArtifactServer(t, priv, "v1", 0, 14)
-	defer as.srv.Close()
-	s := newSyncerFor(t, as, pub)
-	s.st.EnsureLayout()
-
-	// Create three release dirs with increasing mtime.
-	versions := []string{"v1", "v2", "v3"}
-	for i, v := range versions {
-		dir := s.st.releaseDir(safeVersion(v))
-		os.MkdirAll(dir, 0o755)
-		os.WriteFile(filepath.Join(dir, pmtilesName), []byte("x"), 0o644)
-		mod := time.Now().Add(time.Duration(i) * time.Second)
-		os.Chtimes(dir, mod, mod)
-	}
-	if err := s.st.Prune(2); err != nil {
-		t.Fatal(err)
-	}
-	list, _ := s.st.ListReleases()
-	if len(list) != 2 {
-		t.Fatalf("prune kept %d, want 2: %v", len(list), list)
-	}
-	// Oldest (v1) should be gone.
-	if _, err := os.Stat(s.st.releaseDir("v1")); !os.IsNotExist(err) {
-		t.Fatal("oldest release v1 should have been pruned")
+	for _, tc := range []struct {
+		name       string
+		incomplete string // of v1, v2 and v3, which has no manifest yet
+		active     string
+		damaged    string // file that says which release is in use
+		want       []string
+	}{
+		{"the newest two", "", "v3", "", []string{"v2", "v3"}},
+		{"and the active one", "", "v1", "", []string{"v1", "v2", "v3"}},
+		{"a failed install does not count", "v3", "v2", "", []string{"v1", "v2", "v3"}},
+		{"nor does it stay for good", "v1", "v3", "", []string{"v2", "v3"}},
+		{"all if the active one is unknown", "", "v3", activeFile, []string{"v1", "v2", "v3"}},
+		{"all if the pending one is unknown", "", "v3", pendingFile, []string{"v1", "v2", "v3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStore(t.TempDir(), nil)
+			if err := s.EnsureLayout(); err != nil {
+				t.Fatal(err)
+			}
+			write := func(path, text string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, v := range []string{"v1", "v2", "v3"} {
+				dir := s.releaseDir(v)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(dir, pmtilesName), "x")
+				if v != tc.incomplete {
+					write(filepath.Join(dir, manifestName), "{}")
+				}
+				if at := time.Now().Add(time.Duration(i) * time.Second); os.Chtimes(dir, at, at) != nil {
+					t.Fatal("cannot age", dir)
+				}
+			}
+			write(filepath.Join(s.root, activeFile), fmt.Sprintf(`{"version":%q,"safe_dir":%q}`, tc.active, tc.active))
+			if tc.damaged != "" {
+				write(filepath.Join(s.root, tc.damaged), "damaged")
+			}
+			if err := s.Prune(2); (err != nil) != (tc.damaged != "") {
+				t.Errorf("prune: %v", err)
+			}
+			got, err := s.ListReleases()
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Errorf("releases %v, %v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 

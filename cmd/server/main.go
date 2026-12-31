@@ -213,7 +213,8 @@ func servedDataset(dataDir, podDir string) (*tilesync.Manifest, string, error) {
 	}
 	// This process keeps the pod's release on the volume, but only while it runs.
 	// Two newer ones have become active since, so the pod is about to be replaced.
-	// Until then the active one is better than none.
+	// Until then the active one is better than none. Martin may still have the old
+	// one open, but users get tiles of both anyway while pods are replaced.
 	slog.Warn("the release of this pod is gone; serving the active one", "version", ptr.Version)
 	if ptr, err = st.ReadActivePointer(); err != nil {
 		return nil, "", fmt.Errorf("active dataset pointer: %w", err)

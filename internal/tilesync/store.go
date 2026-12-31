@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -315,7 +316,8 @@ func (s *Store) ListReleases() ([]string, error) {
 
 // Prune keeps the newest `retain` releases, the active one, the pending one and
 // those that someone holds, and removes the rest. Retention guarantees at least
-// one rollback target.
+// one rollback target, so what a failed install left behind does not count. That
+// stays for the next attempt, until a newer release is complete.
 func (s *Store) Prune(retain int) error {
 	if retain < 1 {
 		retain = 1
@@ -324,30 +326,57 @@ func (s *Store) Prune(retain int) error {
 	if err != nil {
 		return err
 	}
-	active := ""
-	if ptr, err := s.ReadActivePointer(); err == nil {
-		active = ptr.SafeDir
+	// If either is unknown, any release may be the one in use.
+	active, err := s.ReadActivePointer()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("active release: %w", err)
 	}
-	// Keep the newest `retain` (tail of the oldest-first list) and the active.
+	pending, err := s.ReadPending()
+	if err != nil {
+		return fmt.Errorf("pending release: %w", err)
+	}
 	keep := map[string]bool{}
-	for i := len(all) - 1; i >= 0 && len(keep) < retain; i-- {
-		keep[all[i]] = true
+	if active != nil {
+		keep[active.SafeDir] = true
 	}
-	if active != "" {
-		keep[active] = true
+	if pending != nil {
+		keep[pending.SafeDir] = true
 	}
-	if pm, _ := s.ReadPending(); pm != nil {
-		keep[pm.SafeDir] = true
-	}
-	for _, name := range all {
-		if keep[name] {
+
+	var failed []error
+	complete := 0
+	for _, name := range slices.Backward(all) { // the newest first
+		ok, err := s.isComplete(name)
+		if err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		if ok {
+			complete++
+		}
+		if keep[name] || ok && complete <= retain || !ok && complete == 0 {
 			continue
 		}
 		if err := removeUnlessHeld(s.releaseDir(name)); err != nil {
-			return err
+			failed = append(failed, err)
 		}
 	}
-	return nil
+	return errors.Join(failed...)
+}
+
+// isComplete reports whether a release was installed to the end. The manifest is
+// written after the archive is in place.
+func (s *Store) isComplete(name string) (bool, error) {
+	for _, file := range []string{pmtilesName, manifestName} {
+		_, err := os.Stat(filepath.Join(s.releaseDir(name), file))
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func writeFileAtomic(path string, data []byte) error {

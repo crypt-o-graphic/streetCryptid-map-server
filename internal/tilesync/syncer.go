@@ -78,53 +78,40 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 	if err := s.st.EnsureLayout(); err != nil {
 		return err
 	}
-	turn, err := Lock(ctx, s.cfg.DataDir, startLock)
+	// 1. A valid release on the volume means we can start immediately.
+	local, activated, err := s.useLocal(ctx)
 	if err != nil {
 		return err
 	}
-	defer turn.Unlock()
-
-	// 1. A staged pending release takes priority: validate and activate it.
-	pending, err := s.activatePending()
-	if err != nil {
-		return err
-	}
-	if pending != nil {
-		return s.st.Pin(s.cfg.PodDir, pending)
-	}
-
-	// 2. A valid active release means we can start immediately.
-	started := time.Now()
-	active, activeErr := s.st.ReadActive()
-	if activeErr == nil {
-		s.log.Info("active release valid", "version", active.Version, "bytes", active.Size,
-			"seconds", int(time.Since(started).Seconds()))
-		if err := s.st.Pin(s.cfg.PodDir, active); err != nil {
-			return err
+	if local != nil {
+		if activated {
+			return nil
 		}
-		turn.Unlock() // the next pod can check while this one downloads
-		if err := s.tryFetchAndStage(ctx, active); err != nil {
+		if err := s.tryFetchAndStage(ctx, local); err != nil {
 			s.log.Warn("bootstrap refresh skipped", "err", err.Error())
 		}
 		return nil
 	}
 
-	// 3. No valid active release: we MUST obtain one from the remote manifest.
-	// In-cluster bake mode: no remote manifest, and the first bake hasn't run
+	// 2. In-cluster bake mode: no remote manifest, and the first bake hasn't run
 	// yet. Start the pod anyway (it stays not-Ready until the bake produces data
 	// and has it replaced) so the release reconciles instead of stalling.
 	if s.cfg.ManifestURL == "" && s.cfg.AllowEmpty {
-		s.log.Warn("no valid dataset and bake mode is on; starting not-ready until there is one", "err", activeErr.Error())
-		return s.st.Pin(s.cfg.PodDir, nil)
+		s.log.Warn("no valid dataset and bake mode is on; starting not-ready until there is one")
+		return nil
 	}
 
-	turn.Unlock() // whoever is installing a release needs it to activate that
+	// 3. No valid release: we MUST obtain one from the remote manifest.
 	s.log.Info("no valid active release; fetching from manifest")
 	install, err := Lock(ctx, s.cfg.DataDir, installLock)
 	if err != nil {
 		return err
 	}
 	defer install.Unlock()
+	// Another pod may have installed one while this one waited for its turn.
+	if local, _, err := s.useLocal(ctx); err != nil || local != nil {
+		return err
+	}
 	m, mb, sig, err := s.fetchVerifiedManifest(ctx)
 	if err != nil {
 		return fmt.Errorf("bootstrap: cannot obtain a valid release: %w", err)
@@ -133,6 +120,31 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("bootstrap: %w", err)
 	}
 	return s.st.Pin(s.cfg.PodDir, m)
+}
+
+// useLocal pins the release that this pod should serve of those on the volume: the
+// pending one, which it activates, or else the active one. If neither is valid, it
+// returns nil, and the pod follows whatever becomes active.
+func (s *Syncer) useLocal(ctx context.Context) (m *Manifest, activated bool, err error) {
+	turn, err := Lock(ctx, s.cfg.DataDir, startLock)
+	if err != nil {
+		return nil, false, err
+	}
+	defer turn.Unlock()
+	if m, err = s.activatePending(); err != nil {
+		return nil, false, err
+	}
+	if m != nil {
+		return m, true, s.st.Pin(s.cfg.PodDir, m)
+	}
+	started := time.Now()
+	if m, err = s.st.ReadActive(); err != nil {
+		s.log.Warn("no valid active release", "err", err.Error())
+		return nil, false, s.st.Pin(s.cfg.PodDir, nil)
+	}
+	s.log.Info("active release valid", "version", m.Version, "bytes", m.Size,
+		"seconds", int(time.Since(started).Seconds()))
+	return m, false, s.st.Pin(s.cfg.PodDir, m)
 }
 
 // activatePending activates the release that an updater staged, if there is one,

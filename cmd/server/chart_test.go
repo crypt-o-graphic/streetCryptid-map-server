@@ -3,6 +3,7 @@ package main
 import (
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -169,5 +170,27 @@ func TestChartBakeStagesAreIndependent(t *testing.T) {
 		if strings.Contains(text, stage.forbidden) || strings.Contains(text, "initContainers:") {
 			t.Fatalf("%s couples builder and serving-volume lifetimes:\n%s", stage.file, text)
 		}
+	}
+}
+
+// Everything that may remove releases has to know how many to keep.
+func TestChartRetainsReleases(t *testing.T) {
+	helm, err := exec.LookPath("helm")
+	if err != nil {
+		t.Skip("helm is not installed")
+	}
+	out, err := exec.Command(helm, "template", "maps", filepath.Join("..", "..", "helm", "streetcryptid-map-server"),
+		"--set", "tiles.autoUpdate.enabled=false", "--set", "tiles.retainReleases=4",
+		"--set", "tiles.terrainBake.enabled=true", "--set", "tiles.bake.enabled=true",
+		"--set", "tiles.bake.s3.endpoint=http://s3.example:8333", "--set", "tiles.bake.s3.bucket=bakes",
+		"--set", "tiles.bake.s3.credentialsSecret=map-bake-s3").CombinedOutput()
+	if err != nil {
+		t.Fatalf("helm: %v\n%s", err, out)
+	}
+	volume := regexp.MustCompile(`- name: TILE_DATA_DIR\n`)
+	retain := regexp.MustCompile(`- name: TILE_RETAIN_RELEASES\n +value: "4"\n`)
+	// The init container and both imports. The API only reads the volume.
+	if v, r := len(volume.FindAll(out, -1)), len(retain.FindAll(out, -1)); v != 4 || r != 3 {
+		t.Errorf("%d containers use the tile volume and %d know what to keep, want 4 and 3", v, r)
 	}
 }

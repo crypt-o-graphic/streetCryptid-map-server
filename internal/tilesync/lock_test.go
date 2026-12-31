@@ -9,12 +9,14 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -216,6 +218,56 @@ func TestStartDoesNotWaitForADownload(t *testing.T) {
 	}
 }
 
+type writerFunc func([]byte)
+
+func (f writerFunc) Write(p []byte) (int, error) { f(p); return len(p), nil }
+
+// On an empty volume one pod downloads the first release and the others wait. They
+// use that one then, even if the artifact host is gone by the time.
+func TestStartUsesWhatAnotherPodInstalled(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	v1 := newArtifactServer(t, priv, "v1", 0, 14)
+	defer v1.srv.Close()
+	v1.slow = make(chan struct{})
+	first := newSyncerFor(t, v1, pub)
+
+	cfg := first.cfg
+	cfg.PodDir = t.TempDir()
+	gone := httptest.NewServer(nil)
+	gone.Close()
+	cfg.ManifestURL = gone.URL + "/manifest.json"
+	foundNothing := make(chan struct{})
+	var once sync.Once
+	cfg.Logger = slog.New(slog.NewTextHandler(writerFunc(func(line []byte) {
+		if strings.Contains(string(line), "fetching from manifest") {
+			once.Do(func() { close(foundNothing) })
+		}
+	}), nil))
+	second := NewSyncer(cfg, nil)
+
+	ctx := within(t, 20*time.Second)
+	started := make(chan error, 2)
+	go func() { started <- first.Bootstrap(ctx) }()
+	for v1.downloads.Load() == 0 && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	go func() { started <- second.Bootstrap(ctx) }()
+	select {
+	case <-foundNothing:
+	case <-ctx.Done():
+		t.Fatal("the second pod did not look at the volume")
+	}
+	close(v1.slow)
+	for range 2 {
+		if err := <-started; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ptr, err := second.st.ReadServedPointer(cfg.PodDir); err != nil || ptr.Version != "v1" {
+		t.Fatalf("the second pod serves %+v, %v, want v1", ptr, err)
+	}
+}
+
 func TestStartActivatesDuringAnInstall(t *testing.T) {
 	root := t.TempDir()
 	bake(t, root, "v2")
@@ -328,6 +380,26 @@ func TestLeftoverReleaseMakesRoom(t *testing.T) {
 			releases(t, cfg.DataDir, tc.want...)
 		})
 	}
+}
+
+func TestPruneSkipsWhatItCannotRemove(t *testing.T) {
+	if os.Getuid() == 0 {
+		t.Skip("root can remove everything")
+	}
+	root := leftover(t)
+	s := NewStore(root, nil)
+	stuck := s.releaseDir("v1b") // between v1 and v2
+	if err := os.Mkdir(stuck, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(stuck, 0o755) })
+	if at := time.Now().Add(-150 * time.Minute); os.Chtimes(stuck, at, at) != nil {
+		t.Fatal("cannot age", stuck)
+	}
+	if err := s.Prune(2); !errors.Is(err, os.ErrPermission) {
+		t.Errorf("prune: %v, want a permission error", err)
+	}
+	releases(t, root, "v1b", "v2", "v3")
 }
 
 // What is being installed may lie in an old release directory: an import failed
