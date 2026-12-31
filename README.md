@@ -330,14 +330,13 @@ The v3 route gives a saved stream back byte for byte. `curl --limit-rate
 
 The default cache budget is **4 GiB of representation payloads**, on a **6 GiB
 ReadWriteOnce PVC** (or `persistence.cache.existingClaim`). The extra space covers
-file metadata/allocation and atomic-write headroom. The chart enforces one
-replica and Recreate: this cache is single-writer, not a shared multi-pod index.
-The previous emptyDir default did not survive pod replacement.
+file metadata/allocation and atomic-write headroom. All pods share it
+([Replicas](#replicas)), and it survives them.
 
 Each immutable `.bundle` file atomically contains its key, size, SHA-256 and
 payload. Startup verifies those records, eight at a time, restores LRU from
-last-access mtimes, removes corrupt/incomplete cache-owned files and trims to the
-configured byte budget. Legacy unindexed `.scb1gz` files are removed once. Reads recheck integrity
+last-access mtimes, removes corrupt files and writes abandoned for ten minutes,
+and trims to the configured byte budget. Legacy unindexed `.scb1gz` files are removed once. Reads recheck integrity
 and use a seekable file view, not a whole-response `ReadFile`. Active readers pin
 entries; eviction never drops their byte accounting or invalidates a transfer.
 If all eviction candidates are pinned, insertion fails explicitly. IO failures
@@ -386,7 +385,8 @@ no longer a copy of stored tiles (z12: 0.05 core-s against under 0.01). Nearly e
 real build is a z11 or z12 at a hundredth of that.
 
 The chart therefore gives the API **6 GiB** and **8 CPUs** (limits; it requests
-1 GiB and half a core). The server sets its Go heap limit to four fifths of the
+448 MiB and a quarter core, a little more than an idle pod uses). The server sets
+its Go heap limit to four fifths of the
 container limit, which the chart passes as `MEMORY_LIMIT_BYTES` (4.8 GiB here;
 an explicit `GOMEMLIMIT` wins), so the collector works harder near the limit
 instead of the kernel killing the pod. `GOMAXPROCS` follows the CPU limit by
@@ -411,15 +411,38 @@ believed about who it is.
 
 #### Replicas
 
-The chart runs **one** replica (`replicaCount` is pinned to 1 in the schema,
-with `Recreate`), and that is not only the cache: the planet and terrain
-archives sit on a ReadWriteOnce volume that the updater and importer write.
-Nothing in the API itself is shared between requests except the cache and the
-rate-limit buckets, both per pod, so more replicas need only storage: each pod
-its own cache volume (bundles are deterministic, so separate caches are
-correct, just colder), and the archives on a volume every pod can read
-(ReadOnlyMany or ReadWriteMany, or a copy per pod from a StatefulSet). Rate
-limits would then be per pod. There is no HPA template.
+`replicaCount` is **1** by default. More pods share one copy of the archives and
+one bundle cache. Both volumes are ReadWriteOnce, so all pods run on one node,
+which the default `affinity` sees to. Two pods therefore cover a crash, a deploy
+and a data update, but not the loss or reboot of their node.
+
+- **Updates roll**, with a single replica too. A new pod checks the planet and
+  the bundle cache first, and only then replaces an old one. The node needs room
+  for one more pod meanwhile.
+- **Pods that start together**, after a reboot for example, check the planet in
+  turn. The first serves after one check, the second after two; side by side they
+  would share the volume's speed and both need two.
+- **The bundle cache's directory is its index.** A pod finds the bundles another
+  one built, and all of them keep to one byte budget and one LRU order. No lock
+  is needed: files appear whole, by rename, and every read checks the hash.
+- **The tile volume has locks**: `.start.lock` for taking turns and `.install.lock`
+  for one download or import at a time, which no pod waits for while it has a
+  valid release. A release that a pod serves is locked too, and never pruned.
+  They are kernel locks (`flock`), so they end with their process and never go
+  stale.
+- **During a data update** old and new pods serve different datasets side by side.
+  Each pod keeps to the one its init container pinned in `TILE_POD_DIR`, even if
+  one of its containers restarts. A bundle's ETag and cache key name its dataset,
+  so a download that resumes on another pod never joins two of them.
+- **Rate limits and metrics are per pod.** With two pods a client gets up to twice
+  the configured rate.
+- **No PodDisruptionBudget** by default: it would block draining the node, because
+  the replacement for an evicted pod can only run on that same node.
+- **Moving to another node** (`nodeSelector`) needs `strategy.type=Recreate` for
+  that one upgrade. A rolling one waits forever: the volumes cannot follow while
+  an old pod still runs.
+
+There is no HPA template.
 
 The local reader supports PMTiles **v3 MVT**, internal and tile compression
 **none/gzip**, Hilbert IDs, root/leaf directories, sparse entries and RLE.
@@ -451,8 +474,8 @@ workstation/CI job bakes `planet.pmtiles` and publishes a signed manifest
   release starts even when the artifact host is down.
 - **updater sidecar** (`tiles watch`, on by default) polls the small signed
   manifest, stages a newer verified release, and patches **only this**
-  Deployment's pod-template annotation. Kubernetes recreates the pod
-  (`Recreate` strategy) and the init container activates the pending release.
+  Deployment's pod-template annotation. Kubernetes replaces the pods, and the
+  init container of the first new one activates the pending release.
 
 Every release is verified end to end: Ed25519 signature over the exact
 `manifest.json` bytes, size, SHA-256, PMTiles zoom range, and OpenMapTiles
@@ -534,7 +557,8 @@ CPU/memory limited, Planetiler `--threads`/`-Xmx` bounded, the low-memory mmap
 profile (nodemap spills to SSD), a capped OSM download bandwidth, and a
 suspended-by-default schedule. A planet bake still wants ~64 GB RAM, ~500 GB
 scratch, and ~a day — pin the serving Deployment and importer to the same node
-so they can share the ReadWriteOnce tile volume.
+so they can share the ReadWriteOnce tile volume (to move a running server there,
+see [Replicas](#replicas)).
 
 ```bash
 helm upgrade --install maps helm/streetcryptid-map-server \
@@ -598,7 +622,7 @@ z0–12, integer metres** and served from `<dataDir>/terrain/terrain.pmtiles`:
   the public COGs in place over HTTPS and is **resumable**: progress lives in a
   SQLite staging DB on its scratch volume, so a retried pod continues at the next
   1-degree cell. The Job's last step is `tiles import-terrain`, which moves the
-  archive into place and recreates the pod. `--bbox` (`tiles.terrainBake.bbox`)
+  archive into place and has the pods replaced. `--bbox` (`tiles.terrainBake.bbox`)
   bakes a region; CI bakes one Kyoto cell and imports it with the Go server on
   every PR.
 

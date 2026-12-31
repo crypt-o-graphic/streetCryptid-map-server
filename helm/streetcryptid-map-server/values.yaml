@@ -7,15 +7,23 @@
 nameOverride: ""
 fullnameOverride: ""
 
-# Single replica by default: the bundle cache is single-writer (PVC) and the
-# tiles PVC is ReadWriteOnce. Do not scale up until cross-replica cache
-# coordination is proven.
+# All pods share the tile volume and the bundle cache. Both are ReadWriteOnce, so
+# the pods run on one node (see `affinity`): two survive a crash or an update of
+# either, not the loss of the node.
 replicaCount: 1
 
-# Recreate so old and new Martin never serve different datasets concurrently and
-# ReadWriteOnce volumes stay safe across a data update.
+# A new pod checks the whole planet before it serves, which can take many minutes.
+# So the old one keeps serving until then, also with a single replica. During a
+# data update, old and new pods serve different datasets side by side; ETags and
+# cache keys name the dataset. The node needs room for one more pod meanwhile.
 strategy:
-  type: Recreate
+  type: RollingUpdate
+  rollingUpdate:
+    maxSurge: 1
+    maxUnavailable: 0
+
+# How long a new pod may take. Pods that start together check the planet in turn.
+progressDeadlineSeconds: 7200
 
 image:
   # The custom Go API image built from this repository's Dockerfile (GHCR).
@@ -78,11 +86,12 @@ api:
   # Sized for bundleMaxBuilds: 24. The Go heap limit is set by the server to
   # four fifths of limits.memory (4.8 GiB here), above the 3.9 GiB the worst 24
   # builds need. A dense z14 build is 3-5 core-seconds of gzip, so 24 of them
-  # take 15-20 s on 8 cores; GOMAXPROCS follows limits.cpu.
+  # take 15-20 s on 8 cores; GOMAXPROCS follows limits.cpu. The requests are what
+  # an idle pod uses with some room, so that a second pod fits beside a bake.
   resources:
     requests:
-      cpu: 500m
-      memory: 1Gi
+      cpu: 250m
+      memory: 448Mi
     limits:
       cpu: "8"
       memory: 6Gi
@@ -263,7 +272,7 @@ persistence:
     # Sized for at least two full releases plus one resumable staging file.
     size: 250Gi
   cache:
-    # Single-writer PVC survives pod replacement; allow space for metadata,
+    # Shared by all pods, and survives them. Allow space for metadata,
     # filesystem allocation, and one bounded atomic temporary representation.
     existingClaim: ""
     size: 6Gi
@@ -301,6 +310,8 @@ networkPolicy:
   ingressNamespaceSelector: {}
 
 # --- PodDisruptionBudget ----------------------------------------------------
+# Off, because it would block draining the node: the replacement for an evicted
+# pod can only run on the node that is being drained.
 podDisruptionBudget:
   enabled: false
   minAvailable: 1
@@ -318,6 +329,8 @@ podSecurityContext:
   runAsUser: 65532
   runAsGroup: 65532
   fsGroup: 65532
+  # Do not touch every file again at each start: another pod is using them.
+  fsGroupChangePolicy: OnRootMismatch
   seccompProfile:
     type: RuntimeDefault
 
@@ -330,6 +343,8 @@ securityContext:
 
 nodeSelector: {}
 tolerations: []
+# Empty: all pods on one node, which ReadWriteOnce volumes require. With volumes
+# that several nodes can mount, set your own.
 affinity: {}
 podAnnotations: {}
 
