@@ -15,7 +15,7 @@ import (
 )
 
 // PendingAnnotation is the pod-template annotation the updater patches to make
-// Kubernetes recreate the pod with a fresh init container.
+// Kubernetes replace the pods, each with a fresh init container.
 const PendingAnnotation = "streetcryptid.io/pending-tiles-version"
 
 // TerrainAnnotation is the pod-template annotation a terrain import patches.
@@ -80,7 +80,7 @@ func (k *KubeClient) PatchDeploymentPendingVersion(ctx context.Context, namespac
 	return k.patchTemplateAnnotation(ctx, namespace, name, PendingAnnotation, version)
 }
 
-// PatchDeploymentTerrainVersion recreates the pod onto a newly imported terrain
+// PatchDeploymentTerrainVersion moves the pods onto a newly imported terrain
 // archive. Its own annotation, so a terrain import never names a planet release.
 func (k *KubeClient) PatchDeploymentTerrainVersion(ctx context.Context, namespace, name, version string) error {
 	return k.patchTemplateAnnotation(ctx, namespace, name, TerrainAnnotation, version)

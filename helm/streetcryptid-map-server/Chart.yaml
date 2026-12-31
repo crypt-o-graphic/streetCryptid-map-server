@@ -4,11 +4,13 @@ description: >-
   Privacy-quantized OpenMapTiles map API. A custom Go server owns the only public
   endpoint (coarse XYZ z0-10 + fixed-z10 SCB1 bundles for z11-14); Martin runs as
   a private localhost-only sidecar. Tile data self-bootstraps from a signed
-  artifact manifest and updates by recreating the pod.
+  artifact manifest and updates by replacing the pods one at a time.
 type: application
-version: 0.11.0
+# preStop.sleep
+kubeVersion: ">=1.30.0-0"
+version: 0.12.0
 # appVersion tracks the Go server image tag.
-appVersion: "0.11.0"
+appVersion: "0.12.0"
 keywords:
   - openmaptiles
   - martin

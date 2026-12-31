@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -19,7 +20,6 @@ const (
 	currentLink  = "current"
 	activeFile   = "active.json"
 	pendingFile  = "pending.json"
-	lockFile     = ".lock"
 	pmtilesName  = "planet.pmtiles"
 	manifestName = "manifest.json"
 	sigName      = "manifest.sig"
@@ -147,27 +147,48 @@ func (s *Store) ValidateRelease(safe string) (*Manifest, error) {
 	return m, nil
 }
 
-// Activate points current at the release and writes the active pointer. Both
-// steps are atomic; the active pointer is the API's source of truth and the
-// symlink is what Martin reads.
+// Activate makes m the release that pods start on.
 func (s *Store) Activate(m *Manifest) error {
 	safe := safeVersion(m.Version)
 	if _, err := os.Stat(s.releaseDir(safe)); err != nil {
 		return fmt.Errorf("activate: release %q missing: %w", safe, err)
 	}
-	if err := s.swapSymlink(safe); err != nil {
-		return err
-	}
-	ptr := ActivePointer{Version: m.Version, SafeDir: safe, ActivatedAt: nowRFC3339()}
-	raw, _ := json.MarshalIndent(ptr, "", "  ")
-	return writeFileAtomic(filepath.Join(s.root, activeFile), raw)
+	return writePointer(s.root, m, filepath.Join(releasesDir, safe)) // relative: keeps the volume portable
 }
 
-// swapSymlink atomically repoints current -> releases/<safe>. It writes a temp
-// symlink then renames over the old one so readers never see a missing link.
-func (s *Store) swapSymlink(safe string) error {
-	target := filepath.Join(releasesDir, safe) // relative target keeps the volume portable
-	tmp := s.currentPath() + ".tmp"
+// Pin makes m the release that one pod serves, in dir, which is private to that
+// pod. Its containers all follow this pointer, not the volume's, so they keep to
+// one release even if one of them restarts after another pod activated the next.
+// With no release to serve yet, m is nil and they follow the volume's pointer.
+func (s *Store) Pin(dir string, m *Manifest) error {
+	if dir == "" {
+		return nil
+	}
+	if m != nil {
+		return writePointer(dir, m, s.releaseDir(safeVersion(m.Version)))
+	}
+	if err := os.Remove(filepath.Join(dir, activeFile)); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	return swapSymlink(filepath.Join(dir, currentLink), s.currentPath())
+}
+
+// writePointer points at release m, which target leads to, in dir. Both steps
+// are atomic; the active pointer is the API's source of truth and the symlink is
+// what Martin reads.
+func writePointer(dir string, m *Manifest, target string) error {
+	if err := swapSymlink(filepath.Join(dir, currentLink), target); err != nil {
+		return err
+	}
+	ptr := ActivePointer{Version: m.Version, SafeDir: safeVersion(m.Version), ActivatedAt: nowRFC3339()}
+	raw, _ := json.MarshalIndent(ptr, "", "  ")
+	return writeFileAtomic(filepath.Join(dir, activeFile), raw)
+}
+
+// swapSymlink atomically repoints link -> target. It writes a temp symlink then
+// renames over the old one so readers never see a missing link.
+func swapSymlink(link, target string) error {
+	tmp := link + ".tmp"
 	os.Remove(tmp)
 	if err := os.Symlink(target, tmp); err != nil {
 		if runtime.GOOS == "windows" {
@@ -179,32 +200,41 @@ func (s *Store) swapSymlink(safe string) error {
 	}
 	// On Linux, rename over the old symlink is atomic. Windows refuses to
 	// rename onto an existing name, so fall back to remove-then-rename there.
-	if err := os.Rename(tmp, s.currentPath()); err != nil {
+	if err := os.Rename(tmp, link); err != nil {
 		if runtime.GOOS != "windows" {
 			return err
 		}
-		os.Remove(s.currentPath())
-		return os.Rename(tmp, s.currentPath())
+		os.Remove(link)
+		return os.Rename(tmp, link)
 	}
 	return nil
 }
 
 // ReadActive returns the manifest of the currently active release, if any.
 func (s *Store) ReadActive() (*Manifest, error) {
-	raw, err := os.ReadFile(filepath.Join(s.root, activeFile))
+	ptr, err := s.ReadActivePointer()
 	if err != nil {
-		return nil, err
-	}
-	var ptr ActivePointer
-	if err := json.Unmarshal(raw, &ptr); err != nil {
 		return nil, err
 	}
 	return s.ValidateRelease(ptr.SafeDir)
 }
 
 // ReadActivePointer returns the raw active pointer without full re-validation.
-func (s *Store) ReadActivePointer() (*ActivePointer, error) {
-	raw, err := os.ReadFile(filepath.Join(s.root, activeFile))
+func (s *Store) ReadActivePointer() (*ActivePointer, error) { return readPointer(s.root) }
+
+// ReadServedPointer names the release that a pod serves: the one pinned in dir,
+// or the active one where there is no pin.
+func (s *Store) ReadServedPointer(dir string) (*ActivePointer, error) {
+	if dir != "" {
+		if ptr, err := readPointer(dir); !errors.Is(err, os.ErrNotExist) {
+			return ptr, err
+		}
+	}
+	return s.ReadActivePointer()
+}
+
+func readPointer(dir string) (*ActivePointer, error) {
+	raw, err := os.ReadFile(filepath.Join(dir, activeFile))
 	if err != nil {
 		return nil, err
 	}
@@ -284,8 +314,10 @@ func (s *Store) ListReleases() ([]string, error) {
 	return out, nil
 }
 
-// Prune keeps the newest `retain` releases plus always the active one, removing
-// the rest. Retention guarantees at least one rollback target.
+// Prune keeps the newest `retain` releases, the active one, the pending one and
+// those that someone holds, and removes the rest. Retention guarantees at least
+// one rollback target, so what a failed install left behind does not count. That
+// stays for the next attempt, until a newer release is complete.
 func (s *Store) Prune(retain int) error {
 	if retain < 1 {
 		retain = 1
@@ -294,25 +326,57 @@ func (s *Store) Prune(retain int) error {
 	if err != nil {
 		return err
 	}
-	active := ""
-	if ptr, err := s.ReadActivePointer(); err == nil {
-		active = ptr.SafeDir
+	// If either is unknown, any release may be the one in use.
+	active, err := s.ReadActivePointer()
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("active release: %w", err)
 	}
-	// Keep the newest `retain` (tail of the oldest-first list) and the active.
+	pending, err := s.ReadPending()
+	if err != nil {
+		return fmt.Errorf("pending release: %w", err)
+	}
 	keep := map[string]bool{}
-	for i := len(all) - 1; i >= 0 && len(keep) < retain; i-- {
-		keep[all[i]] = true
+	if active != nil {
+		keep[active.SafeDir] = true
 	}
-	if active != "" {
-		keep[active] = true
+	if pending != nil {
+		keep[pending.SafeDir] = true
 	}
-	for _, name := range all {
-		if keep[name] {
+
+	var failed []error
+	complete := 0
+	for _, name := range slices.Backward(all) { // the newest first
+		ok, err := s.isComplete(name)
+		if err != nil {
+			failed = append(failed, err)
 			continue
 		}
-		os.RemoveAll(s.releaseDir(name))
+		if ok {
+			complete++
+		}
+		if keep[name] || ok && complete <= retain || !ok && complete == 0 {
+			continue
+		}
+		if err := removeUnlessHeld(s.releaseDir(name)); err != nil {
+			failed = append(failed, err)
+		}
 	}
-	return nil
+	return errors.Join(failed...)
+}
+
+// isComplete reports whether a release was installed to the end. The manifest is
+// written after the archive is in place.
+func (s *Store) isComplete(name string) (bool, error) {
+	for _, file := range []string{pmtilesName, manifestName} {
+		_, err := os.Stat(filepath.Join(s.releaseDir(name), file))
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+	}
+	return true, nil
 }
 
 func writeFileAtomic(path string, data []byte) error {

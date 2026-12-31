@@ -6,8 +6,13 @@ metadata:
     {{- include "scms.labels" . | nindent 4 }}
 spec:
   replicas: {{ .Values.replicaCount }}
+  progressDeadlineSeconds: {{ .Values.progressDeadlineSeconds }}
   strategy:
-    {{- toYaml .Values.strategy | nindent 4 }}
+    type: {{ .Values.strategy.type }}
+    {{- if eq .Values.strategy.type "RollingUpdate" }}
+    rollingUpdate:
+      {{- toYaml .Values.strategy.rollingUpdate | nindent 6 }}
+    {{- end }}
   selector:
     matchLabels:
       {{- include "scms.selectorLabels" . | nindent 6 }}
@@ -36,17 +41,27 @@ spec:
       nodeSelector:
         {{- toYaml . | nindent 8 }}
       {{- end }}
-      {{- with .Values.affinity }}
       affinity:
+        {{- with .Values.affinity }}
         {{- toYaml . | nindent 8 }}
-      {{- end }}
+        {{- else }}
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  {{- include "scms.selectorLabels" . | nindent 18 }}
+                  app.kubernetes.io/component: api
+        {{- end }}
       {{- with .Values.tolerations }}
       tolerations:
         {{- toYaml . | nindent 8 }}
       {{- end }}
 
       # --- Bootstrap init container ---------------------------------------
-      # Activates a valid (or pending) verified release before Martin starts.
+      # Activates a valid (or pending) verified release before Martin starts, and
+      # pins it in /release. The other containers follow that, so a pod serves one
+      # release even if a container restarts after another pod activated the next.
       initContainers:
         - name: tiles-bootstrap
           image: {{ include "scms.apiImage" . }}
@@ -57,6 +72,8 @@ spec:
           volumeMounts:
             - name: tiles
               mountPath: {{ .Values.tiles.dataDir }}
+            - name: release
+              mountPath: /release
             {{- if .Values.tiles.publicKey }}
             - name: manifest-key
               mountPath: /config
@@ -91,6 +108,8 @@ spec:
               value: "http://127.0.0.1:{{ .Values.martin.port }}/catalog"
             - name: TILE_DATA_DIR
               value: {{ .Values.tiles.dataDir | quote }}
+            - name: TILE_POD_DIR
+              value: /release
             - name: BUNDLE_CACHE_DIR
               value: {{ .Values.api.cache.dir | quote }}
             - name: BUNDLE_CACHE_MAX_BYTES
@@ -123,6 +142,19 @@ spec:
                 resourceFieldRef:
                   containerName: map-api
                   resource: limits.memory
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
+          # It checks the whole bundle cache before it listens: gigabytes, and
+          # slower while another pod checks the planet. Up to 40 minutes.
+          startupProbe:
+            httpGet:
+              path: /livez
+              port: http
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 240
           livenessProbe:
             httpGet:
               path: /livez
@@ -143,6 +175,9 @@ spec:
             - name: tiles
               mountPath: {{ .Values.tiles.dataDir }}
               readOnly: true
+            - name: release
+              mountPath: /release
+              readOnly: true
             - name: cache
               mountPath: {{ .Values.api.cache.dir }}
           securityContext:
@@ -157,7 +192,7 @@ spec:
           args:
             - "--listen-addresses"
             - "127.0.0.1:{{ .Values.martin.port }}"
-            - "{{ .Values.tiles.dataDir }}/current/planet.pmtiles"
+            - /release/current/planet.pmtiles
           # No ports are declared: Martin is reached only over pod localhost and
           # must never be exposed by a Service, Ingress, hostPort or LoadBalancer.
           #
@@ -170,9 +205,16 @@ spec:
           # which drags map-api /readyz (it checks Martin's catalog) down with it.
           # Martin's health is instead gated by map-api's /readyz over pod-local
           # 127.0.0.1 -> that container's readiness is what governs the Service.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 15 # longer than map-api takes requests
           volumeMounts:
             - name: tiles
               mountPath: {{ .Values.tiles.dataDir }}
+              readOnly: true
+            - name: release
+              mountPath: /release
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -198,6 +240,9 @@ spec:
           volumeMounts:
             - name: tiles
               mountPath: {{ .Values.tiles.dataDir }}
+            - name: release
+              mountPath: /release
+              readOnly: true
             {{- if .Values.tiles.publicKey }}
             - name: manifest-key
               mountPath: /config
@@ -214,7 +259,7 @@ spec:
             {{- toYaml .Values.tiles.autoUpdate.resources | nindent 12 }}
         {{- end }}
 
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       volumes:
         - name: tiles
           persistentVolumeClaim:
@@ -227,6 +272,9 @@ spec:
           persistentVolumeClaim:
             claimName: {{ include "scms.fullname" . }}-cache
           {{- end }}
+        - name: release
+          emptyDir:
+            sizeLimit: 1Mi
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi

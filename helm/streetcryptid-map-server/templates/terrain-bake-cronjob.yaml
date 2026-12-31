@@ -80,6 +80,8 @@ spec:
               env:
                 - name: TILE_DATA_DIR
                   value: {{ .Values.tiles.dataDir | quote }}
+                - name: TILE_RETAIN_RELEASES
+                  value: {{ .Values.tiles.retainReleases | quote }}
                 - name: POD_NAMESPACE
                   valueFrom:
                     fieldRef:

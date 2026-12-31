@@ -243,7 +243,12 @@ class BakeTests(unittest.TestCase):
 
     def test_failed_import_reuses_download_and_does_not_mark_success(self):
         manifest = self.manifest()
-        with patch.object(bake.subprocess, "run", side_effect=RuntimeError("notify failed")):
+
+        def fail_import(command, **_):
+            if "import" in command:
+                raise RuntimeError("notify failed")
+
+        with patch.object(bake.subprocess, "run", side_effect=fail_import):
             with self.assertRaisesRegex(RuntimeError, "notify failed"):
                 bake.import_ready(self.store)
         work = Path(os.environ["TILE_DATA_DIR"]) / "staging" / "bake-build-1"
@@ -252,10 +257,24 @@ class BakeTests(unittest.TestCase):
         requests = len(self.client.requests)
         with patch.object(bake.subprocess, "run") as run:
             bake.import_ready(self.store)
-        run.assert_called_once()
+        self.assertEqual([call.args[0][2] for call in run.call_args_list], ["prune", "import"])
         artifact_requests = [r for r in self.client.requests[requests:] if r[0].endswith(".pmtiles")]
         self.assertEqual(artifact_requests, [])
         self.assertEqual(bake.read_json(work / "installed.json"), manifest)
+
+    def test_import_makes_room_before_it_downloads(self):
+        self.manifest()
+        steps = []
+        download = self.store.download
+
+        def recorded_download(*args):
+            steps.append("download")
+            return download(*args)
+
+        with patch.object(bake.subprocess, "run", side_effect=lambda command, **_: steps.append(command[2])), \
+                patch.object(self.store, "download", side_effect=recorded_download):
+            bake.import_ready(self.store)
+        self.assertEqual(steps, ["prune", "download", "import"])
 
     def test_import_retry_recovers_artifact_moved_before_manifest_was_saved(self):
         self.manifest()

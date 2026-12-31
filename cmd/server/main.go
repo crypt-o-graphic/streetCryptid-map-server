@@ -83,15 +83,17 @@ func runServe(log *slog.Logger) error {
 		MaxTileBytes: envInt64("BUNDLE_MAX_BYTES", 64*1024*1024),
 	})
 
-	cch, err := cache.New(os.Getenv("BUNDLE_CACHE_DIR"), envInt64("BUNDLE_CACHE_MAX_BYTES", 4*1024*1024*1024))
-	if err != nil {
-		return fmt.Errorf("cache: %w", err)
-	}
-
-	dataset, path, err := activeDataset(os.Getenv("TILE_DATA_DIR"))
+	// First, because the cache check can take minutes: once held, no import
+	// removes the release.
+	dataset, path, err := servedDataset(os.Getenv("TILE_DATA_DIR"), os.Getenv("TILE_POD_DIR"))
 	if err != nil {
 		return err
 	}
+	release, err := tilesync.Hold(filepath.Dir(path))
+	if err != nil {
+		return fmt.Errorf("active dataset: %w", err)
+	}
+	defer release.Unlock()
 	bundleSource, err := pmtiles.Open(path)
 	if err != nil {
 		return fmt.Errorf("active PMTiles: %w", err)
@@ -104,6 +106,11 @@ func runServe(log *slog.Logger) error {
 	}
 	if terrainReader != nil {
 		defer terrainReader.Close()
+	}
+
+	cch, err := cache.New(os.Getenv("BUNDLE_CACHE_DIR"), envInt64("BUNDLE_CACHE_MAX_BYTES", 4*1024*1024*1024))
+	if err != nil {
+		return fmt.Errorf("cache: %w", err)
 	}
 
 	trusted, err := httpapi.ParseTrustedProxies(os.Getenv("TRUSTED_PROXY_CIDRS"))
@@ -144,15 +151,20 @@ func runServe(log *slog.Logger) error {
 		IdleTimeout:  envDuration("HTTP_IDLE_TIMEOUT", 60*time.Second),
 	}
 
+	drained := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		stop() // a second signal ends the process at once
+		drained <- httpSrv.Shutdown(context.Background())
 	}()
 
 	log.Info("map api listening", "addr", httpSrv.Addr, "dataset", dataset.Version, "version", version)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	// Only the listener is closed yet. Returning now would cut off every response
+	// that is still being sent; none takes longer than the write timeout.
+	if err := <-drained; err != nil {
 		return err
 	}
 	log.Info("shutdown complete")
@@ -186,15 +198,31 @@ func openTerrain(dataDir string, log *slog.Logger) (*httpapi.Terrain, *pmtiles.R
 
 // The bootstrap verifies the large artifact. Serve pins that exact release file
 // for its lifetime, rather than following a mutable "current" symlink per read.
-func activeDataset(dataDir string) (*tilesync.Manifest, string, error) {
+func servedDataset(dataDir, podDir string) (*tilesync.Manifest, string, error) {
 	if dataDir == "" {
 		return nil, "", errors.New("TILE_DATA_DIR is required for direct bundle reads")
 	}
 	st := tilesync.NewStore(dataDir, nil)
-	ptr, err := st.ReadActivePointer()
+	ptr, err := st.ReadServedPointer(podDir)
 	if err != nil {
 		return nil, "", fmt.Errorf("active dataset pointer: %w", err)
 	}
+	m, path, err := releaseFor(st, ptr)
+	if podDir == "" || !errors.Is(err, os.ErrNotExist) {
+		return m, path, err
+	}
+	// This process keeps the pod's release on the volume, but only while it runs.
+	// Two newer ones have become active since, so the pod is about to be replaced.
+	// Until then the active one is better than none. Martin may still have the old
+	// one open, but users get tiles of both anyway while pods are replaced.
+	slog.Warn("the release of this pod is gone; serving the active one", "version", ptr.Version)
+	if ptr, err = st.ReadActivePointer(); err != nil {
+		return nil, "", fmt.Errorf("active dataset pointer: %w", err)
+	}
+	return releaseFor(st, ptr)
+}
+
+func releaseFor(st *tilesync.Store, ptr *tilesync.ActivePointer) (*tilesync.Manifest, string, error) {
 	if ptr.SafeDir == "" || ptr.SafeDir == "." || ptr.SafeDir == ".." ||
 		strings.ContainsAny(ptr.SafeDir, `/\`) || filepath.IsAbs(ptr.SafeDir) {
 		return nil, "", errors.New("invalid active release directory")
@@ -228,7 +256,7 @@ func activeDataset(dataDir string) (*tilesync.Manifest, string, error) {
 
 func runTiles(log *slog.Logger, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tiles <bootstrap|watch|verify>")
+		return errors.New("usage: tiles <bootstrap|watch|verify|prune|import|import-terrain>")
 	}
 	cfg, err := loadTileConfig(log)
 	if err != nil {
@@ -268,10 +296,16 @@ func runTiles(log *slog.Logger, args []string) error {
 		fmt.Printf("active release OK: version=%s zoom=%d-%d schema=%s\n", m.Version, m.MinZoom, m.MaxZoom, m.TileSchema)
 		return nil
 
+	case "prune":
+		// The planet bake's import runs this before it downloads the archive.
+		ctx, cancel := context.WithTimeout(context.Background(), envDuration("TILE_IMPORT_TIMEOUT", 6*time.Hour))
+		defer cancel()
+		return tilesync.NewSyncer(cfg, nil).Prune(ctx)
+
 	case "import":
 		// tiles import <pmtiles-path> [version]  — install a locally-baked file
-		// as the active release (in-cluster bake mode). Optionally triggers a pod
-		// recreate when POD_NAMESPACE/DEPLOYMENT_NAME are set.
+		// as the active release (in-cluster bake mode). Optionally has the pods
+		// replaced when POD_NAMESPACE/DEPLOYMENT_NAME are set.
 		if len(args) < 2 {
 			return errors.New("usage: tiles import <pmtiles-path> [version]")
 		}
@@ -317,10 +351,10 @@ func runTiles(log *slog.Logger, args []string) error {
 					cfg.Namespace = k.Namespace()
 				}
 			} else {
-				log.Warn("import-terrain: no in-cluster client; will not trigger pod recreate", "err", err.Error())
+				log.Warn("import-terrain: no in-cluster client; will not replace the pods", "err", err.Error())
 			}
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Minute)
+		ctx, cancel := context.WithTimeout(context.Background(), envDuration("TILE_IMPORT_TIMEOUT", 6*time.Hour))
 		defer cancel()
 		if _, err := tilesync.NewSyncer(cfg, kube).ImportTerrain(ctx, args[1], importVersion); err != nil {
 			return fmt.Errorf("import-terrain: %w", err)
@@ -352,6 +386,7 @@ func loadTileConfig(log *slog.Logger) (tilesync.Config, error) {
 	}
 	return tilesync.Config{
 		DataDir:        dataDir,
+		PodDir:         os.Getenv("TILE_POD_DIR"),
 		ManifestURL:    os.Getenv("TILE_MANIFEST_URL"),
 		PublicKey:      pub,
 		AuthToken:      token,

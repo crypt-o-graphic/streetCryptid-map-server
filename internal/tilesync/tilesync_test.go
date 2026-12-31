@@ -15,6 +15,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -46,11 +48,13 @@ func synthPMTiles(minZoom, maxZoom int) []byte {
 }
 
 type artifactServer struct {
-	srv      *httptest.Server
-	manifest []byte
-	sig      []byte
-	pmtiles  []byte
-	rangeReq int
+	srv       *httptest.Server
+	manifest  []byte
+	sig       []byte
+	pmtiles   []byte
+	rangeReq  int
+	downloads atomic.Int32
+	slow      chan struct{} // if set, a download starts only once it is closed
 }
 
 func newArtifactServer(t *testing.T, priv ed25519.PrivateKey, version string, minZoom, maxZoom int) *artifactServer {
@@ -80,18 +84,14 @@ func newArtifactServer(t *testing.T, priv ed25519.PrivateKey, version string, mi
 	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) { w.Write(as.manifest) })
 	mux.HandleFunc("/manifest.sig", func(w http.ResponseWriter, r *http.Request) { w.Write(as.sig) })
 	mux.HandleFunc("/planet.pmtiles", func(w http.ResponseWriter, r *http.Request) {
-		if rng := r.Header.Get("Range"); rng != "" {
-			as.rangeReq++
-			var start int
-			fmt.Sscanf(rng, "bytes=%d-", &start)
-			if start < len(as.pmtiles) {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(as.pmtiles)-1, len(as.pmtiles)))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(as.pmtiles[start:])
-				return
-			}
+		as.downloads.Add(1)
+		if as.slow != nil {
+			<-as.slow
 		}
-		w.Write(as.pmtiles)
+		if r.Header.Get("Range") != "" {
+			as.rangeReq++
+		}
+		http.ServeContent(w, r, "planet.pmtiles", time.Time{}, bytes.NewReader(as.pmtiles))
 	})
 	return as
 }
@@ -246,34 +246,77 @@ func TestResumableDownload(t *testing.T) {
 	if !bytes.Equal(got, as.pmtiles) {
 		t.Fatal("resumed file bytes differ")
 	}
+
+	// Stopped while it checked the complete file: nothing is left to download.
+	before := as.downloads.Load()
+	if err := s.dl.DownloadArtifact(context.Background(), m, part); err != nil {
+		t.Fatalf("complete file: %v", err)
+	}
+	if n := as.downloads.Load() - before; n != 0 {
+		t.Fatalf("%d downloads of a complete file", n)
+	}
+	// Complete, but not the artifact: start over.
+	got[len(got)-1] ^= 1
+	os.WriteFile(part, got, 0o600)
+	if err := s.dl.DownloadArtifact(context.Background(), m, part); err != nil {
+		t.Fatalf("spoilt file: %v", err)
+	}
+	if got, _ = os.ReadFile(part); !bytes.Equal(got, as.pmtiles) {
+		t.Fatal("spoilt file kept")
+	}
 }
 
 func TestPruneRetainsReleases(t *testing.T) {
-	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
-	as := newArtifactServer(t, priv, "v1", 0, 14)
-	defer as.srv.Close()
-	s := newSyncerFor(t, as, pub)
-	s.st.EnsureLayout()
-
-	// Create three release dirs with increasing mtime.
-	versions := []string{"v1", "v2", "v3"}
-	for i, v := range versions {
-		dir := s.st.releaseDir(safeVersion(v))
-		os.MkdirAll(dir, 0o755)
-		os.WriteFile(filepath.Join(dir, pmtilesName), []byte("x"), 0o644)
-		mod := time.Now().Add(time.Duration(i) * time.Second)
-		os.Chtimes(dir, mod, mod)
-	}
-	if err := s.st.Prune(2); err != nil {
-		t.Fatal(err)
-	}
-	list, _ := s.st.ListReleases()
-	if len(list) != 2 {
-		t.Fatalf("prune kept %d, want 2: %v", len(list), list)
-	}
-	// Oldest (v1) should be gone.
-	if _, err := os.Stat(s.st.releaseDir("v1")); !os.IsNotExist(err) {
-		t.Fatal("oldest release v1 should have been pruned")
+	for _, tc := range []struct {
+		name       string
+		incomplete string // of v1, v2 and v3, which has no manifest yet
+		active     string
+		damaged    string // file that says which release is in use
+		want       []string
+	}{
+		{"the newest two", "", "v3", "", []string{"v2", "v3"}},
+		{"and the active one", "", "v1", "", []string{"v1", "v2", "v3"}},
+		{"a failed install does not count", "v3", "v2", "", []string{"v1", "v2", "v3"}},
+		{"nor does it stay for good", "v1", "v3", "", []string{"v2", "v3"}},
+		{"all if the active one is unknown", "", "v3", activeFile, []string{"v1", "v2", "v3"}},
+		{"all if the pending one is unknown", "", "v3", pendingFile, []string{"v1", "v2", "v3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := NewStore(t.TempDir(), nil)
+			if err := s.EnsureLayout(); err != nil {
+				t.Fatal(err)
+			}
+			write := func(path, text string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(text), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, v := range []string{"v1", "v2", "v3"} {
+				dir := s.releaseDir(v)
+				if err := os.MkdirAll(dir, 0o755); err != nil {
+					t.Fatal(err)
+				}
+				write(filepath.Join(dir, pmtilesName), "x")
+				if v != tc.incomplete {
+					write(filepath.Join(dir, manifestName), "{}")
+				}
+				if at := time.Now().Add(time.Duration(i) * time.Second); os.Chtimes(dir, at, at) != nil {
+					t.Fatal("cannot age", dir)
+				}
+			}
+			write(filepath.Join(s.root, activeFile), fmt.Sprintf(`{"version":%q,"safe_dir":%q}`, tc.active, tc.active))
+			if tc.damaged != "" {
+				write(filepath.Join(s.root, tc.damaged), "damaged")
+			}
+			if err := s.Prune(2); (err != nil) != (tc.damaged != "") {
+				t.Errorf("prune: %v", err)
+			}
+			got, err := s.ListReleases()
+			if err != nil || !slices.Equal(got, tc.want) {
+				t.Errorf("releases %v, %v, want %v", got, err, tc.want)
+			}
+		})
 	}
 }
 

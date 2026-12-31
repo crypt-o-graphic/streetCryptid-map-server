@@ -1,9 +1,17 @@
-// Package cache stores immutable, checksummed representations in a single-writer
-// disk LRU. Each atomic file contains its own index record, so restart needs no
-// separately committed index. Only the owning process may write this directory.
+// Package cache stores immutable, checksummed representations in a disk LRU.
+// Each atomic file contains its own index record, so restart needs no separately
+// committed index.
+//
+// The pods of one node share a directory. It is the truth, and each process's
+// index only a copy of it: a lookup the index cannot answer tries the file, a
+// write first catches up with what the others stored and evicted, and an eviction
+// asks the file when it was last used. They need no lock between them. A file
+// appears complete, by rename; every read checks its hash; and one evicted while it
+// is being read stays readable.
 package cache
 
 import (
+	"container/heap"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
@@ -14,7 +22,6 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
-	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -30,6 +37,14 @@ const maxEntries = 100000
 // was no faster there (tilesync's hashReads).
 const startupChecks = 8
 
+// A value is written to a tempPrefix file first. One untouched for staleWrite
+// belongs to a process that died, or to a request that has timed out since. A
+// younger one may be another process's write, and counts against the budget.
+const (
+	tempPrefix = ".bundle-"
+	staleWrite = 2 * time.Minute
+)
+
 // readBufs hold what verify reads. Its reads are large for the same reason:
 // most bundles then need one or two, not one per 32 KiB.
 var readBufs = sync.Pool{New: func() any { b := make([]byte, 1<<20); return &b }}
@@ -41,10 +56,14 @@ var ErrPinned = errors.New("cache: capacity is pinned by active readers")
 type Cache struct {
 	dir      string
 	maxBytes int64
+	// writing is held to list the directory and to add files to it. mu guards what
+	// follows, and is not held while the directory is read: on a network volume
+	// that can take a while, and hits need mu. Whoever takes both takes writing
+	// first.
+	writing  sync.Mutex
 	mu       sync.Mutex
-	entries  map[string]*entry
+	entries  map[string]*entry // by file name
 	total    int64
-	pending  int64 // bytes reserved by writes that have not been indexed yet
 	inflight map[string]*call
 }
 
@@ -98,9 +117,10 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 		if file.IsDir() {
 			continue
 		}
-		// Discard only this cache's uncommitted files and legacy unindexed data.
-		if strings.HasPrefix(name, ".bundle-") || strings.HasSuffix(name, ".scb1gz") {
-			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+		// Discard only legacy unindexed data here; sync drops the uncommitted
+		// files that nobody is writing any more.
+		if strings.HasSuffix(name, ".scb1gz") {
+			if err := c.remove(name); err != nil {
 				return nil, err
 			}
 			continue
@@ -111,23 +131,148 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 	}
 	for i, r := range checkAll(dir, names) {
 		name, e, err := names[i], r.entry, r.err
+		if errors.Is(err, os.ErrNotExist) {
+			continue // another process evicted it since the listing
+		}
 		if err != nil {
 			if !errors.Is(err, ErrCorrupt) {
 				return nil, err
 			}
 			slog.Warn("discarding corrupt bundle cache entry", "file", name, "err", err)
-			if err := os.Remove(filepath.Join(dir, name)); err != nil {
+			if err := c.remove(name); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		c.entries[e.Key] = e
-		c.total += e.Size
+		c.addLocked(name, e)
 	}
-	if err := c.evictLocked(0); err != nil {
+	pending, err := c.sync()
+	if err != nil {
+		return nil, err
+	}
+	if err := c.evictLocked(pending); err != nil && !errors.Is(err, ErrPinned) {
 		return nil, err
 	}
 	return c, nil
+}
+
+// sync brings the index in line with the directory, which other processes change
+// too, and returns the bytes of the writes in flight, theirs and ours. The caller
+// holds writing.
+//
+// It takes the names only: a full cache has tens of thousands of files, and a look
+// at each one made every write take several times as long. When others last used a
+// file is evictLocked's question, for the few it is about to remove.
+func (c *Cache) sync() (pending int64, err error) {
+	dir, err := os.Open(c.dir)
+	if err != nil {
+		return 0, err
+	}
+	files, err := dir.ReadDir(-1)
+	dir.Close()
+	if err != nil {
+		return 0, err
+	}
+	present := make(map[string]bool, len(files))
+	for _, file := range files {
+		name := file.Name()
+		if file.IsDir() {
+			continue
+		}
+		if strings.HasSuffix(name, ".bundle") {
+			present[name] = true
+			continue
+		}
+		if !strings.HasPrefix(name, tempPrefix) {
+			continue
+		}
+		info, err := file.Info()
+		if err != nil {
+			logUnreadable(name, err)
+			continue
+		}
+		if time.Since(info.ModTime()) < staleWrite {
+			pending += info.Size()
+		} else if err := c.remove(name); err != nil {
+			return 0, err
+		}
+	}
+
+	var unknown []string
+	c.mu.Lock()
+	for name := range present {
+		if c.entries[name] == nil {
+			unknown = append(unknown, name)
+		}
+	}
+	for name, e := range c.entries {
+		// What a reader here still has open takes up space until it is closed.
+		if !present[name] && e.readers == 0 {
+			delete(c.entries, name)
+			c.total -= e.Size
+		}
+	}
+	c.mu.Unlock()
+	for _, name := range unknown {
+		e, err := c.peek(name)
+		if err != nil {
+			logUnreadable(name, err)
+			continue
+		}
+		c.mu.Lock()
+		c.addLocked(name, e)
+		c.mu.Unlock()
+	}
+	return pending, nil
+}
+
+// logUnreadable reports a file that a write skips: another process's file must not
+// make every write here fail. One that has just gone is no error, and peek has
+// dealt with a corrupt one.
+func logUnreadable(name string, err error) {
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt) {
+		slog.Error("cannot read a file in the bundle cache", "file", name, "err", err)
+	}
+}
+
+// peek reads the index record of a file that another process stored. The payload
+// is checked by Open.
+func (c *Cache) peek(name string) (*entry, error) {
+	f, err := os.Open(filepath.Join(c.dir, name))
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	e, err := readEntry(f)
+	if err == nil && fileFor(e.Key) != name {
+		err = ErrCorrupt
+	}
+	if errors.Is(err, ErrCorrupt) {
+		slog.Warn("discarding corrupt bundle cache entry", "file", name, "err", err)
+		if removeErr := c.remove(name); removeErr != nil {
+			return nil, removeErr
+		}
+	}
+	return e, err
+}
+
+// addLocked indexes e, unless the file is indexed already, and returns its entry.
+func (c *Cache) addLocked(name string, e *entry) *entry {
+	if old := c.entries[name]; old != nil {
+		return old
+	}
+	c.entries[name] = e
+	c.total += e.Size
+	return e
+}
+
+// remove deletes a file that another process may have deleted already.
+func (c *Cache) remove(name string) error {
+	err := os.Remove(filepath.Join(c.dir, name))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	return err
 }
 
 type checked struct {
@@ -179,7 +324,8 @@ func inspect(path string) (*os.File, *entry, error) {
 	return f, e, nil
 }
 
-func verify(f *os.File) (*entry, error) {
+// readEntry reads a file's index record and leaves f at the payload.
+func readEntry(f *os.File) (*entry, error) {
 	fi, err := f.Stat()
 	if err != nil {
 		return nil, err
@@ -207,6 +353,15 @@ func verify(f *os.File) (*entry, error) {
 	if e.Key == "" || e.Size < 0 || e.Size > maxObjectBytes || fi.Size() != e.offset+e.Size {
 		return nil, ErrCorrupt
 	}
+	e.lastUsed = fi.ModTime()
+	return &e, nil
+}
+
+func verify(f *os.File) (*entry, error) {
+	e, err := readEntry(f)
+	if err != nil {
+		return nil, err
+	}
 	h := sha256.New()
 	buf := readBufs.Get().(*[]byte)
 	defer readBufs.Put(buf)
@@ -217,8 +372,7 @@ func verify(f *os.File) (*entry, error) {
 	if hex.EncodeToString(h.Sum(nil)) != e.Hash {
 		return nil, ErrCorrupt
 	}
-	e.lastUsed = fi.ModTime()
-	return &e, nil
+	return e, nil
 }
 
 // Open checks integrity before returning a seekable, payload-only file view.
@@ -227,11 +381,18 @@ func (c *Cache) Open(key string) (*Reader, error) {
 	if !c.enabled() {
 		return nil, os.ErrNotExist
 	}
+	name := fileFor(key)
 	c.mu.Lock()
-	e := c.entries[key]
+	e := c.entries[name]
 	if e == nil {
+		// Another process may have stored it since the last write here.
 		c.mu.Unlock()
-		return nil, os.ErrNotExist
+		stored, err := c.peek(name)
+		if err != nil {
+			return nil, err
+		}
+		c.mu.Lock()
+		e = c.addLocked(name, stored)
 	}
 	// Pinned before the lock is dropped, so eviction cannot take the file while
 	// it is hashed. The hash runs unlocked: it reads the whole object, and under
@@ -243,7 +404,7 @@ func (c *Cache) Open(key string) (*Reader, error) {
 		defer c.mu.Unlock()
 		e.readers--
 	}
-	path := filepath.Join(c.dir, fileFor(key))
+	path := filepath.Join(c.dir, name)
 	f, checked, err := inspect(path)
 	if err != nil {
 		c.mu.Lock()
@@ -251,18 +412,19 @@ func (c *Cache) Open(key string) (*Reader, error) {
 		e.readers--
 		if errors.Is(err, ErrCorrupt) || errors.Is(err, os.ErrNotExist) {
 			// Another reader may have dropped the same entry already.
-			if c.entries[key] == e {
-				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
+			if c.entries[name] == e {
+				if removeErr := c.remove(name); removeErr != nil {
 					return nil, removeErr
 				}
-				delete(c.entries, key)
+				delete(c.entries, name)
 				c.total -= e.Size
 			}
 		}
 		return nil, err
 	}
 	now := time.Now()
-	if err := os.Chtimes(path, now, now); err != nil {
+	// Evicted by another process since it was opened: f still reads it.
+	if err := os.Chtimes(path, now, now); err != nil && !errors.Is(err, os.ErrNotExist) {
 		f.Close()
 		unpin()
 		return nil, err
@@ -303,7 +465,9 @@ func (c *Cache) Put(key string, data []byte) error {
 //
 // The file is written and synced without the lock: builds run in parallel, and
 // one large write under the lock stalled every other write and every hit. Its
-// bytes are reserved first, so writes in flight stay inside the byte budget.
+// bytes are reserved first, so writes in flight stay inside the byte budget. That
+// holds between processes too, but for a write another one reserves at the same
+// moment.
 func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
 	var size int64
 	for _, p := range parts {
@@ -327,39 +491,10 @@ func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
 	if len(meta) > 4096 {
 		return false, errors.New("cache: key too long")
 	}
-	// Same namespace always denotes the same bytes, never replace an open file.
-	exists := func() (bool, error) {
-		if old := c.entries[key]; old != nil {
-			if old.Hash != e.Hash {
-				return true, errors.New("cache: immutable key collision")
-			}
-			return true, nil
-		}
-		return false, nil
-	}
-	c.mu.Lock()
-	if found, err := exists(); found {
-		c.mu.Unlock()
+	name := fileFor(key)
+	f, err := c.reserve(name, e)
+	if f == nil {
 		return err == nil, err
-	}
-	if err := c.evictLocked(e.Size); err != nil {
-		c.mu.Unlock()
-		return false, err
-	}
-	c.pending += e.Size
-	c.mu.Unlock()
-	reserved := true
-	defer func() {
-		if reserved {
-			c.mu.Lock()
-			c.pending -= e.Size
-			c.mu.Unlock()
-		}
-	}()
-
-	f, err := os.CreateTemp(c.dir, ".bundle-")
-	if err != nil {
-		return false, err
 	}
 	tmp := f.Name()
 	defer func() {
@@ -390,46 +525,108 @@ func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
 		return false, closeErr
 	}
 
+	c.writing.Lock()
+	defer c.writing.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	c.pending -= e.Size
-	reserved = false
 	// The same value may have been written by another caller meanwhile.
-	if found, err := exists(); found {
+	if found, err := c.storedLocked(name, e); found {
 		return err == nil, err
 	}
-	if err := os.Rename(tmp, filepath.Join(c.dir, fileFor(key))); err != nil {
+	if err := os.Rename(tmp, filepath.Join(c.dir, name)); err != nil {
 		return false, err
 	}
-	c.entries[key] = e
-	c.total += e.Size
+	c.addLocked(name, e)
 	return true, nil
 }
 
+// storedLocked reports whether e is stored already. The same key always denotes
+// the same bytes: never replace an open file.
+func (c *Cache) storedLocked(name string, e *entry) (bool, error) {
+	old := c.entries[name]
+	if old != nil && old.Hash != e.Hash {
+		return true, errors.New("cache: immutable key collision")
+	}
+	return old != nil, nil
+}
+
+// reserve makes room for e, beside the writes in flight, and creates the temporary
+// file for it. The file is given its size at once: that is the reservation, and
+// every process sees it. If e is stored already, there is no file and no error.
+func (c *Cache) reserve(name string, e *entry) (*os.File, error) {
+	c.writing.Lock()
+	defer c.writing.Unlock()
+	pending, err := c.sync()
+	if err != nil {
+		return nil, err
+	}
+	c.mu.Lock()
+	found, err := c.storedLocked(name, e)
+	if !found {
+		err = c.evictLocked(pending + e.Size)
+	}
+	c.mu.Unlock()
+	if found || err != nil {
+		return nil, err
+	}
+	f, err := os.CreateTemp(c.dir, tempPrefix)
+	if err != nil {
+		return nil, err
+	}
+	if err := f.Truncate(e.Size); err != nil {
+		f.Close()
+		os.Remove(f.Name())
+		return nil, err
+	}
+	return f, nil
+}
+
+// evictLocked drops the least recently used entries until incoming more bytes
+// fit the budget.
 func (c *Cache) evictLocked(incoming int64) error {
-	all := make([]*entry, 0, len(c.entries))
-	available := c.maxBytes - c.total - c.pending
+	idle := make(byUse, 0, len(c.entries))
+	available := c.maxBytes - c.total
 	for _, e := range c.entries {
 		if e.readers == 0 {
-			all = append(all, e)
+			idle = append(idle, e)
 			available += e.Size
 		}
 	}
-	if available < incoming || (len(c.entries) >= maxEntries && len(all) == 0) {
+	if available < incoming || (len(c.entries) >= maxEntries && len(idle) == 0) {
 		return ErrPinned
 	}
-	sort.Slice(all, func(i, j int) bool { return all[i].lastUsed.Before(all[j].lastUsed) })
-	for _, e := range all {
-		if c.total+c.pending+incoming <= c.maxBytes && len(c.entries) < maxEntries {
-			break
+	heap.Init(&idle)
+	for len(idle) > 0 && (c.total+incoming > c.maxBytes || len(c.entries) >= maxEntries) {
+		e := idle[0]
+		name := fileFor(e.Key)
+		// Every hit touches its file, and another process may have had one since.
+		if info, err := os.Stat(filepath.Join(c.dir, name)); err == nil && info.ModTime().After(e.lastUsed) {
+			e.lastUsed = info.ModTime()
+			heap.Fix(&idle, 0)
+			continue
 		}
-		if err := os.Remove(filepath.Join(c.dir, fileFor(e.Key))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := c.remove(name); err != nil {
 			return err
 		}
-		delete(c.entries, e.Key)
+		heap.Pop(&idle)
+		delete(c.entries, name)
 		c.total -= e.Size
 	}
 	return nil
+}
+
+// byUse is a heap of entries with the least recently used one on top.
+type byUse []*entry
+
+func (h byUse) Len() int           { return len(h) }
+func (h byUse) Less(i, j int) bool { return h[i].lastUsed.Before(h[j].lastUsed) }
+func (h byUse) Swap(i, j int)      { h[i], h[j] = h[j], h[i] }
+func (h *byUse) Push(e any)        { *h = append(*h, e.(*entry)) }
+func (h *byUse) Pop() any {
+	last := len(*h) - 1
+	e := (*h)[last]
+	*h = (*h)[:last]
+	return e
 }
 
 func (c *Cache) Do(key string, build func() ([]byte, error)) ([]byte, error) {
@@ -460,6 +657,7 @@ func (c *Cache) Do(key string, build func() ([]byte, error)) ([]byte, error) {
 	return cl.data, cl.err
 }
 
+// Bytes is the payload in the directory as of this process's last write or start.
 func (c *Cache) Bytes() int64 {
 	c.mu.Lock()
 	defer c.mu.Unlock()

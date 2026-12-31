@@ -7,7 +7,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/junephilip/streetcryptid-map-server/internal/pmtiles"
 	"github.com/junephilip/streetcryptid-map-server/internal/privacy"
@@ -16,7 +15,7 @@ import (
 // The terrain DEM is one archive beside the planet releases, not a release
 // series of its own: it is baked rarely (the Copernicus DEM changes on the scale
 // of years), it is optional (the app falls back to flat parkland without it),
-// and an import is a single atomic rename followed by a pod recreate.
+// and an import is a single atomic rename, after which the pods are replaced.
 const (
 	terrainDirName     = "terrain"
 	terrainFileName    = "terrain.pmtiles"
@@ -78,7 +77,7 @@ func terrainContentType(tileType byte) string {
 }
 
 // ImportTerrain verifies a baked terrain archive and installs it atomically as
-// the served DEM, then (in-cluster) recreates the pod so it reopens the file.
+// the served DEM, then (in-cluster) replaces the pods so they open the new file.
 func (s *Syncer) ImportTerrain(ctx context.Context, path, version string) (*TerrainInfo, error) {
 	if version == "" {
 		version = nowRFC3339()
@@ -93,11 +92,16 @@ func (s *Syncer) ImportTerrain(ctx context.Context, path, version string) (*Terr
 		return nil, err
 	}
 
-	lock, err := Lock(s.cfg.DataDir, 5*time.Minute, 30*time.Minute)
+	install, err := Lock(ctx, s.cfg.DataDir, installLock)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Unlock()
+	defer install.Unlock()
+	source, err := s.receive(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("terrain import: %w", err)
+	}
+	defer source.Unlock()
 
 	dst := TerrainPath(s.cfg.DataDir)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
@@ -117,7 +121,7 @@ func (s *Syncer) ImportTerrain(ctx context.Context, path, version string) (*Terr
 
 	if s.kube != nil && s.cfg.DeploymentName != "" {
 		if err := s.kube.PatchDeploymentTerrainVersion(ctx, s.cfg.Namespace, s.cfg.DeploymentName, info.Version); err != nil {
-			s.log.Warn("could not trigger pod recreate after terrain import", "err", err.Error())
+			s.log.Warn("could not replace the pods after terrain import", "err", err.Error())
 		}
 	}
 	return info, nil

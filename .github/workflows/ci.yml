@@ -62,6 +62,23 @@ jobs:
           fi
           echo "OK: disablePrivacy rejected by schema"
 
+  # Two pods in a real cluster, sharing real volumes, while a data update replaces
+  # them one by one. Not one request may fail.
+  rolling-update:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: true
+      - uses: azure/setup-helm@v4
+        with:
+          version: v3.16.4
+      - name: update the data under load
+        run: scripts/rolling-update-test.sh
+
   # The terrain bake against the real public DEM, on one 1-degree cell (Kyoto),
   # then installed with the server's own import so the Go reader proves it can
   # serve what Python wrote. Keeps the year-scale bake from breaking silently.

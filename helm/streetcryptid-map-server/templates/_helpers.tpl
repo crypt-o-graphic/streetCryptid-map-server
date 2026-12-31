@@ -66,6 +66,8 @@ http://127.0.0.1:{{ .Values.martin.port }}/{{ include "scms.martinSource" . }}
 {{- define "scms.tilesEnv" -}}
 - name: TILE_DATA_DIR
   value: {{ .Values.tiles.dataDir | quote }}
+- name: TILE_POD_DIR
+  value: /release
 {{- if .Values.tiles.manifestURL }}
 - name: TILE_MANIFEST_URL
   value: {{ .Values.tiles.manifestURL | quote }}
