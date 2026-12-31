@@ -138,11 +138,10 @@ func (s *Store) ValidateRelease(safe string) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
-	art := filepath.Join(dir, pmtilesName)
-	if err := verifyDigest(art, m); err != nil {
+	if err := s.verifyArtifact(dir, m); err != nil {
 		return nil, err
 	}
-	if err := VerifyPMTilesAgainstManifest(art, m); err != nil {
+	if err := VerifyPMTilesAgainstManifest(filepath.Join(dir, pmtilesName), m); err != nil {
 		return nil, err
 	}
 	return m, nil

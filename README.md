@@ -335,9 +335,9 @@ replica and Recreate: this cache is single-writer, not a shared multi-pod index.
 The previous emptyDir default did not survive pod replacement.
 
 Each immutable `.bundle` file atomically contains its key, size, SHA-256 and
-payload. Startup verifies those records, restores LRU from last-access mtimes,
-removes corrupt/incomplete cache-owned files and trims to the configured byte
-budget. Legacy unindexed `.scb1gz` files are removed once. Reads recheck integrity
+payload. Startup verifies those records, eight at a time, restores LRU from
+last-access mtimes, removes corrupt/incomplete cache-owned files and trims to the
+configured byte budget. Legacy unindexed `.scb1gz` files are removed once. Reads recheck integrity
 and use a seekable file view, not a whole-response `ReadFile`. Active readers pin
 entries; eviction never drops their byte accounting or invalidates a transfer.
 If all eviction candidates are pinned, insertion fails explicitly. IO failures
@@ -459,6 +459,30 @@ Every release is verified end to end: Ed25519 signature over the exact
 metadata. A failed download/signature/hash leaves the active release untouched;
 at least two releases are retained for rollback. The signing private key never
 enters the cluster.
+
+### Checking the planet
+
+Every start reads the whole archive and checks its SHA-256, so the time to the
+first tile is mostly how fast the volume can be read. Measured on an 82 GB planet
+on a Longhorn volume whose only replica was on another node, over 1 Gbit/s:
+
+| Reads | Speed | 82 GB | A 16 KiB read meanwhile |
+| --- | --- | --- | --- |
+| 32 KiB, one at a time (up to 0.10.0) | 32 MB/s | 43 min | not measured |
+| 1 MiB, 4 at once | 78 MB/s | 17 min | 22 ms |
+| **1 MiB, 8 at once** | **99 MB/s** | **14 min** | **71 ms** |
+| 1 MiB, 16 at once | 98 MB/s | 14 min | 208 ms |
+
+A 16 KiB read took 3 ms with the link quiet. Eight at once fills that link, so
+only a faster one, or a replica on the pod's node, makes a start shorter.
+
+A plain SHA-256 runs front to back on one core. For a faster volume, a release
+that passed gets a `blocks.json` beside its archive: the SHA-256 of the SHA-256s
+of its 1 MiB blocks, which every core checks together. Later starts still read
+every byte, and check it against that instead. The file is only a shortcut: if
+it is missing, damaged or does not match, the manifest's SHA-256 decides, so it
+can be deleted at any time and never makes a good release invalid. Signed
+releases do not use it, because the signature does not cover it.
 
 ### In-cluster bake (no external download)
 

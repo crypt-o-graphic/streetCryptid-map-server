@@ -93,9 +93,11 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 	}
 
 	// 2. A valid active release means we can start immediately.
+	started := time.Now()
 	active, activeErr := s.st.ReadActive()
 	if activeErr == nil {
-		s.log.Info("active release valid", "version", active.Version)
+		s.log.Info("active release valid", "version", active.Version, "bytes", active.Size,
+			"seconds", int(time.Since(started).Seconds()))
 		// Opportunistically refresh from remote, but never block startup on it.
 		if err := s.tryFetchAndStage(ctx, active); err != nil {
 			s.log.Warn("bootstrap refresh skipped", "err", err.Error())
@@ -108,7 +110,7 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 	// yet. Start the pod anyway (it stays not-Ready until the bake produces data
 	// and triggers a recreate) so the release reconciles instead of stalling.
 	if s.cfg.ManifestURL == "" && s.cfg.AllowEmpty {
-		s.log.Warn("no dataset yet and bake mode is on; starting not-ready until a bake completes")
+		s.log.Warn("no valid dataset and bake mode is on; starting not-ready until there is one", "err", activeErr.Error())
 		return nil
 	}
 
