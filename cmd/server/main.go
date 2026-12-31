@@ -151,15 +151,20 @@ func runServe(log *slog.Logger) error {
 		IdleTimeout:  envDuration("HTTP_IDLE_TIMEOUT", 60*time.Second),
 	}
 
+	drained := make(chan error, 1)
 	go func() {
 		<-ctx.Done()
-		shutCtx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
-		defer cancel()
-		_ = httpSrv.Shutdown(shutCtx)
+		stop() // a second signal ends the process at once
+		drained <- httpSrv.Shutdown(context.Background())
 	}()
 
 	log.Info("map api listening", "addr", httpSrv.Addr, "dataset", dataset.Version, "version", version)
-	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	if err := httpSrv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	// Only the listener is closed yet. Returning now would cut off every response
+	// that is still being sent; none takes longer than the write timeout.
+	if err := <-drained; err != nil {
 		return err
 	}
 	log.Info("shutdown complete")
