@@ -335,7 +335,7 @@ file metadata/allocation and atomic-write headroom. All pods share it
 
 Each immutable `.bundle` file atomically contains its key, size, SHA-256 and
 payload. Startup verifies those records, eight at a time, restores LRU from
-last-access mtimes, removes corrupt files and writes abandoned for ten minutes,
+last-access mtimes, removes corrupt files and writes abandoned for two minutes,
 and trims to the configured byte budget. Legacy unindexed `.scb1gz` files are removed once. Reads recheck integrity
 and use a seekable file view, not a whole-response `ReadFile`. Active readers pin
 entries; eviction never drops their byte accounting or invalidates a transfer.

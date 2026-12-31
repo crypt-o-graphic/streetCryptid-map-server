@@ -129,6 +129,14 @@ func TestEvictionByAnotherPod(t *testing.T) {
 	if n := pods[1].Bytes(); n != 1000 || len(stored(t, dir, ".bundle")) != 1 {
 		t.Fatalf("counted %d bytes in %v", n, stored(t, dir, ".bundle"))
 	}
+
+	// Neither has looked for its bundle since the other one evicted it.
+	for i, key := range []string{"b", "a"} {
+		put(t, pods[i], key, 1000)
+		if _, ok := pods[1-i].Get(key); !ok {
+			t.Fatalf("bundle %s was not stored again after its eviction", key)
+		}
+	}
 }
 
 func TestStartupLeavesAnotherPodsWriteAlone(t *testing.T) {
