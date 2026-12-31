@@ -412,9 +412,11 @@ believed about who it is.
 #### Replicas
 
 `replicaCount` is **1** by default. More pods share one copy of the archives and
-one bundle cache. Both volumes are ReadWriteOnce, so all pods run on one node,
-which the default `affinity` sees to. Two pods therefore cover a crash, a deploy
-and a data update, but not the loss or reboot of their node.
+one bundle cache. All of them run on one node, which the default `affinity` sees
+to: both volumes are ReadWriteOnce, and the locks and the cache rely on a shared
+kernel, so do not spread the pods even over volumes that would allow it. Two pods
+therefore cover a crash, a deploy and a data update, but not the loss or reboot of
+their node.
 
 - **Updates roll**, with a single replica too. A new pod checks the planet and
   the bundle cache first, and only then replaces an old one. That one serves for

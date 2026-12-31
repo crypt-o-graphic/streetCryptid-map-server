@@ -347,8 +347,8 @@ securityContext:
 
 nodeSelector: {}
 tolerations: []
-# Empty: all pods on one node, which ReadWriteOnce volumes require. With volumes
-# that several nodes can mount, set your own.
+# Empty: all pods on one node. If you set your own, keep them together: besides the
+# ReadWriteOnce volumes, the locks and the cache need the pods to share a kernel.
 affinity: {}
 podAnnotations: {}
 
