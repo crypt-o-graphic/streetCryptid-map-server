@@ -70,8 +70,16 @@ func TestPodsShareOneBudget(t *testing.T) {
 	const size, budget = 1000, 10 * 1000
 	dir := t.TempDir()
 	pods := openPods(t, dir, budget, 2)
+	start := time.Now()
 	for i := range 50 {
-		put(t, pods[i%2], fmt.Sprint(i), size)
+		key := fmt.Sprint(i)
+		put(t, pods[i%2], key, size)
+		// A second apart. Linux stamps files every few milliseconds only, so the
+		// order of these writes would be lost.
+		at := start.Add(time.Duration(i) * time.Second)
+		if err := os.Chtimes(filepath.Join(dir, fileFor(key)), at, at); err != nil {
+			t.Fatal(err)
+		}
 		if n := len(stored(t, dir, ".bundle")) * size; n > budget {
 			t.Fatalf("%d bytes stored after %d writes, budget %d", n, i+1, budget)
 		}
