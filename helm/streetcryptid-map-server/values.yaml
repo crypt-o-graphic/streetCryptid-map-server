@@ -71,6 +71,9 @@ api:
   # proxy's own address. Empty: every request is limited by its socket peer,
   # which behind an ingress means all users share the ingress pods' buckets.
   trustedProxyCIDRs: ""
+  # The server hashes the whole planet archive once after it starts, in the
+  # background at this rate (README, "What a start checks"). 0 turns it off.
+  datasetCheckBytesPerSec: 8388608
   cache:
     # Persistent, checksummed SCB1 stages and complete SCB2 representations.
     dir: /cache

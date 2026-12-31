@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -114,6 +115,9 @@ func (d *Downloader) DownloadArtifact(ctx context.Context, m *Manifest, partPath
 	return verifyDigest(partPath, m)
 }
 
+// ErrDigest means an artifact was read in full and is not what its manifest says.
+var ErrDigest = errors.New("artifact does not match its manifest")
+
 // verifyDigest streams the file and checks its size and SHA-256 against m.
 func verifyDigest(path string, m *Manifest) error {
 	f, err := os.Open(path)
@@ -134,7 +138,7 @@ func verifyDigest(path string, m *Manifest) error {
 	}
 	got := hex.EncodeToString(h.Sum(nil))
 	if !strings.EqualFold(got, m.SHA256) {
-		return fmt.Errorf("verify: sha256 %s != manifest %s", got, m.SHA256)
+		return fmt.Errorf("verify: %w: sha256 %s != manifest %s", ErrDigest, got, m.SHA256)
 	}
 	return nil
 }

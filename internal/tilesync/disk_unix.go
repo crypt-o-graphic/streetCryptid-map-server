@@ -4,6 +4,7 @@ package tilesync
 
 import (
 	"fmt"
+	"os"
 	"syscall"
 )
 
@@ -24,4 +25,12 @@ func ensureFreeSpace(dir string, need int64) error {
 		return fmt.Errorf("insufficient disk: need %d, have %d", need+margin, avail)
 	}
 	return nil
+}
+
+// inodeOf tells a replaced file from the original when size and mtime agree.
+func inodeOf(fi os.FileInfo) uint64 {
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok {
+		return uint64(st.Ino)
+	}
+	return 0
 }

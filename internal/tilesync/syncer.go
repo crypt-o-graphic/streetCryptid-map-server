@@ -70,15 +70,28 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 	if err := s.st.EnsureLayout(); err != nil {
 		return err
 	}
+
+	// 0. The usual restart: nothing staged, no remote to ask, and the active
+	// release is the file that was verified. This only reads, so it does not wait
+	// for the volume lock: an import holds that for as long as it hashes, and a
+	// container killed mid-hash leaves it behind until it is stale.
+	if pm, err := s.st.ReadPending(); pm == nil && err == nil && s.cfg.ManifestURL == "" {
+		if m, err := s.st.trustActive(); err == nil {
+			s.log.Info("active release already verified", "version", m.Version)
+			return nil
+		}
+	}
+
 	lock, err := Lock(s.cfg.DataDir, 2*time.Minute, 15*time.Minute)
 	if err != nil {
 		return err
 	}
 	defer lock.Unlock()
 
-	// 1. A staged pending release takes priority: validate and activate it.
+	// 1. A staged pending release takes priority: activate it. Staging verified it
+	// and left a record; without a matching one it is verified in full here.
 	if pm, _ := s.st.ReadPending(); pm != nil {
-		if m, err := s.st.ValidateRelease(pm.SafeDir); err == nil {
+		if m, err := s.trustOrValidate(pm.SafeDir); err == nil {
 			if err := s.st.Activate(m); err != nil {
 				return err
 			}
@@ -93,7 +106,7 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 	}
 
 	// 2. A valid active release means we can start immediately.
-	active, activeErr := s.st.ReadActive()
+	active, activeErr := s.activeRelease()
 	if activeErr == nil {
 		s.log.Info("active release valid", "version", active.Version)
 		// Opportunistically refresh from remote, but never block startup on it.
@@ -121,6 +134,41 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 		return fmt.Errorf("bootstrap: %w", err)
 	}
 	return nil
+}
+
+// activeRelease returns the active release's manifest, reading the whole artifact
+// only when nothing shows that this same file was verified before.
+func (s *Syncer) activeRelease() (*Manifest, error) {
+	ptr, err := s.st.ReadActivePointer()
+	if err != nil {
+		return nil, err
+	}
+	if m, err := s.st.adoptActive(ptr); err == nil {
+		s.log.Info("active release was verified before it was activated; recorded", "version", m.Version, "activated_at", ptr.ActivatedAt)
+		return m, nil
+	} else if !errors.Is(err, errHasRecord) {
+		s.log.Warn("active release has no usable verification record", "reason", err.Error())
+	}
+	return s.trustOrValidate(ptr.SafeDir)
+}
+
+// trustOrValidate accepts a release on its verification record, or verifies all
+// of it. The full pass takes as long as reading the artifact, so it says so.
+func (s *Syncer) trustOrValidate(safe string) (*Manifest, error) {
+	m, err := s.st.TrustRelease(safe)
+	if err == nil {
+		return m, nil
+	}
+	if _, statErr := os.Stat(s.st.PMTilesPathFor(safe)); statErr != nil {
+		return nil, statErr
+	}
+	s.log.Info("verifying the whole release; this reads every byte", "release", safe, "reason", err.Error())
+	start := time.Now()
+	m, err = s.st.ValidateRelease(safe)
+	if err == nil {
+		s.log.Info("release verified", "version", m.Version, "took", time.Since(start).Round(time.Second).String())
+	}
+	return m, err
 }
 
 // tryFetchAndStage checks the remote for a newer release during bootstrap and
@@ -210,7 +258,7 @@ func (s *Syncer) updateStep(ctx context.Context) error {
 // is idempotent: an already-present valid release short-circuits the download.
 func (s *Syncer) stageRelease(ctx context.Context, m *Manifest, mb, sig string) error {
 	safe := safeVersion(m.Version)
-	if _, err := s.st.ValidateRelease(safe); err == nil {
+	if _, err := s.trustOrValidate(safe); err == nil {
 		return nil // already have this release, verified
 	}
 	part := s.st.StagingPart(m)

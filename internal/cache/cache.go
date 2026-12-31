@@ -24,6 +24,9 @@ import (
 const maxObjectBytes = 3*(65*1024*1024+40) + 20
 const maxEntries = 100000
 
+// minFileBytes is the fixed header plus the shortest possible record.
+const minFileBytes = 8 + 2
+
 var ErrDisabled = errors.New("cache: persistence disabled")
 var ErrCorrupt = errors.New("cache: corrupt entry")
 var ErrPinned = errors.New("cache: capacity is pinned by active readers")
@@ -32,16 +35,20 @@ type Cache struct {
 	dir      string
 	maxBytes int64
 	mu       sync.Mutex
-	entries  map[string]*entry
+	entries  map[string]*entry // by file name, which is all a restart knows
 	total    int64
 	pending  int64 // bytes reserved by writes that have not been indexed yet
 	inflight map[string]*call
 }
 
+// entry is a file's own record. One restored by New has only its file's name,
+// size and mtime until it is first opened: Hash is empty, and Size counts the
+// record (a few hundred bytes) along with the payload.
 type entry struct {
 	Key      string `json:"key"`
 	Size     int64  `json:"size"`
 	Hash     string `json:"sha256"`
+	file     string
 	lastUsed time.Time
 	offset   int64
 	readers  int
@@ -70,6 +77,9 @@ func (r *Reader) Close() error {
 	return r.closeErr
 }
 
+// New indexes the directory from file names, sizes and mtimes alone. It opens
+// none of the files: reading gigabytes of bundles kept the server from listening
+// for minutes, and Open checks a file's record and hash before every use anyway.
 func New(dir string, maxBytes int64) (*Cache, error) {
 	c := &Cache{dir: dir, maxBytes: maxBytes, entries: make(map[string]*entry), inflight: make(map[string]*call)}
 	if !c.enabled() {
@@ -97,22 +107,19 @@ func New(dir string, maxBytes int64) (*Cache, error) {
 		if !strings.HasSuffix(name, ".bundle") {
 			continue
 		}
-		f, e, err := inspect(filepath.Join(dir, name))
-		if err == nil {
-			err = f.Close()
-		}
+		fi, err := file.Info()
 		if err != nil {
-			if !errors.Is(err, ErrCorrupt) {
-				return nil, err
-			}
-			slog.Warn("discarding corrupt bundle cache entry", "file", name, "err", err)
+			return nil, err
+		}
+		if !fi.Mode().IsRegular() || fi.Size() < minFileBytes {
+			slog.Warn("discarding corrupt bundle cache entry", "file", name)
 			if err := os.Remove(filepath.Join(dir, name)); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		c.entries[e.Key] = e
-		c.total += e.Size
+		c.entries[name] = &entry{Size: fi.Size(), file: name, lastUsed: fi.ModTime()}
+		c.total += fi.Size()
 	}
 	if err := c.evictLocked(0); err != nil {
 		return nil, err
@@ -178,7 +185,6 @@ func verify(f *os.File) (*entry, error) {
 	if hex.EncodeToString(h.Sum(nil)) != e.Hash {
 		return nil, ErrCorrupt
 	}
-	e.lastUsed = fi.ModTime()
 	return &e, nil
 }
 
@@ -188,8 +194,9 @@ func (c *Cache) Open(key string) (*Reader, error) {
 	if !c.enabled() {
 		return nil, os.ErrNotExist
 	}
+	name := fileFor(key)
 	c.mu.Lock()
-	e := c.entries[key]
+	e := c.entries[name]
 	if e == nil {
 		c.mu.Unlock()
 		return nil, os.ErrNotExist
@@ -204,7 +211,7 @@ func (c *Cache) Open(key string) (*Reader, error) {
 		defer c.mu.Unlock()
 		e.readers--
 	}
-	path := filepath.Join(c.dir, fileFor(key))
+	path := filepath.Join(c.dir, name)
 	f, checked, err := inspect(path)
 	if err != nil {
 		c.mu.Lock()
@@ -212,11 +219,11 @@ func (c *Cache) Open(key string) (*Reader, error) {
 		e.readers--
 		if errors.Is(err, ErrCorrupt) || errors.Is(err, os.ErrNotExist) {
 			// Another reader may have dropped the same entry already.
-			if c.entries[key] == e {
+			if c.entries[name] == e {
 				if removeErr := os.Remove(path); removeErr != nil && !errors.Is(removeErr, os.ErrNotExist) {
 					return nil, removeErr
 				}
-				delete(c.entries, key)
+				delete(c.entries, name)
 				c.total -= e.Size
 			}
 		}
@@ -230,6 +237,7 @@ func (c *Cache) Open(key string) (*Reader, error) {
 	}
 	c.mu.Lock()
 	e.lastUsed = now
+	e.Hash = checked.Hash
 	c.mu.Unlock()
 	return &Reader{SectionReader: io.NewSectionReader(f, checked.offset, checked.Size), file: f, release: unpin}, nil
 }
@@ -280,7 +288,8 @@ func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
 	for _, p := range parts {
 		h.Write(p)
 	}
-	e := &entry{Key: key, Size: size, Hash: hex.EncodeToString(h.Sum(nil)), lastUsed: time.Now()}
+	name := fileFor(key)
+	e := &entry{Key: key, Size: size, Hash: hex.EncodeToString(h.Sum(nil)), file: name, lastUsed: time.Now()}
 	meta, err := json.Marshal(e)
 	if err != nil {
 		return false, err
@@ -289,9 +298,11 @@ func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
 		return false, errors.New("cache: key too long")
 	}
 	// Same namespace always denotes the same bytes, never replace an open file.
+	// A restored file not opened yet has no hash to compare; if it turns out to be
+	// damaged, the Open that finds out drops it and the value is built again.
 	exists := func() (bool, error) {
-		if old := c.entries[key]; old != nil {
-			if old.Hash != e.Hash {
+		if old := c.entries[name]; old != nil {
+			if old.Hash != "" && old.Hash != e.Hash {
 				return true, errors.New("cache: immutable key collision")
 			}
 			return true, nil
@@ -359,10 +370,10 @@ func (c *Cache) PutParts(key string, parts [][]byte) (stored bool, err error) {
 	if found, err := exists(); found {
 		return err == nil, err
 	}
-	if err := os.Rename(tmp, filepath.Join(c.dir, fileFor(key))); err != nil {
+	if err := os.Rename(tmp, filepath.Join(c.dir, name)); err != nil {
 		return false, err
 	}
-	c.entries[key] = e
+	c.entries[name] = e
 	c.total += e.Size
 	return true, nil
 }
@@ -384,10 +395,10 @@ func (c *Cache) evictLocked(incoming int64) error {
 		if c.total+c.pending+incoming <= c.maxBytes && len(c.entries) < maxEntries {
 			break
 		}
-		if err := os.Remove(filepath.Join(c.dir, fileFor(e.Key))); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := os.Remove(filepath.Join(c.dir, e.file)); err != nil && !errors.Is(err, os.ErrNotExist) {
 			return err
 		}
-		delete(c.entries, e.Key)
+		delete(c.entries, e.file)
 		c.total -= e.Size
 	}
 	return nil
@@ -419,6 +430,13 @@ func (c *Cache) Do(key string, build func() ([]byte, error)) ([]byte, error) {
 	}()
 	cl.data, cl.err = build()
 	return cl.data, cl.err
+}
+
+// Len is the number of files indexed.
+func (c *Cache) Len() int {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return len(c.entries)
 }
 
 func (c *Cache) Bytes() int64 {

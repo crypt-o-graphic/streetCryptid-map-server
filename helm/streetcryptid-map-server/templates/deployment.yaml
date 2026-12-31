@@ -105,6 +105,8 @@ spec:
               value: {{ .Values.api.bundleRequestTimeout | quote }}
             - name: BUNDLE_MAX_BYTES
               value: {{ .Values.api.bundleMaxBytes | int64 | quote }}
+            - name: DATASET_CHECK_BYTES_PER_SEC
+              value: {{ .Values.api.datasetCheckBytesPerSec | int64 | quote }}
             - name: HTTP_READ_TIMEOUT
               value: {{ .Values.api.httpReadTimeout | quote }}
             - name: HTTP_WRITE_TIMEOUT

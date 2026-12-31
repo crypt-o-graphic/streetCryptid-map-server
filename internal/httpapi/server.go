@@ -63,8 +63,10 @@ type Config struct {
 	// peer is one of them is rate limited by the client address that proxy
 	// reported; any other peer is its own client, whatever headers it sends.
 	TrustedProxies []netip.Prefix
-	Logger         *slog.Logger
-	Now            func() time.Time
+	// Gauges are extra metrics rendered at /metrics, by full metric name.
+	Gauges map[string]func() float64
+	Logger *slog.Logger
+	Now    func() time.Time
 }
 
 // TileSource returns transfer-decoded MVT or nil for a known-empty tile.
@@ -119,6 +121,9 @@ func New(cfg Config, client *martin.Client, c *cache.Cache) *Server {
 		c, _ = cache.New("", 0)
 	}
 	m := newMetrics()
+	for name, f := range cfg.Gauges {
+		m.registerGauge(name, f)
+	}
 	s := &Server{
 		cfg:     cfg,
 		client:  client,

@@ -1,10 +1,14 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
+	"io"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"testing"
@@ -122,6 +126,42 @@ func TestGoMemoryLimitFollowsContainerLimit(t *testing.T) {
 	} {
 		if got := goMemoryLimit(tc.explicit, tc.container); got != tc.want {
 			t.Errorf("goMemoryLimit(%q, %d) = %d, want %d", tc.explicit, tc.container, got, tc.want)
+		}
+	}
+}
+
+// The check that starts no longer wait for: it must report, not stop anything.
+func TestDatasetCheckReports(t *testing.T) {
+	root, path := installTestDataset(t)
+	m, _, err := activeDataset(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	log := slog.New(slog.NewTextHandler(io.Discard, nil))
+	damaged := append([]byte{}, raw...)
+	damaged[len(damaged)-1]++
+	stopped, cancel := context.WithCancel(context.Background())
+	cancel()
+	for _, tc := range []struct {
+		name       string
+		ctx        context.Context
+		data       []byte
+		rate       int64
+		ok, failed float64
+	}{
+		{"intact", context.Background(), raw, 1 << 30, 1, 0},
+		{"damaged", context.Background(), damaged, 1 << 30, 0, 1},
+		{"stopped", stopped, raw, 1, 0, 0},
+	} {
+		c := &datasetCheck{}
+		c.run(tc.ctx, log, bytes.NewReader(tc.data), m, tc.rate)
+		g := c.gauges()
+		if ok, failed := g["mapapi_dataset_check_ok"](), g["mapapi_dataset_check_failed"](); ok != tc.ok || failed != tc.failed {
+			t.Errorf("%s: ok=%v failed=%v", tc.name, ok, failed)
 		}
 	}
 }

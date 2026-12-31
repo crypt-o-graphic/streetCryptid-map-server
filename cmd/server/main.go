@@ -17,6 +17,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -25,6 +26,7 @@ import (
 	"runtime/debug"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -83,10 +85,12 @@ func runServe(log *slog.Logger) error {
 		MaxTileBytes: envInt64("BUNDLE_MAX_BYTES", 64*1024*1024),
 	})
 
+	indexStart := time.Now()
 	cch, err := cache.New(os.Getenv("BUNDLE_CACHE_DIR"), envInt64("BUNDLE_CACHE_MAX_BYTES", 4*1024*1024*1024))
 	if err != nil {
 		return fmt.Errorf("cache: %w", err)
 	}
+	log.Info("bundle cache indexed", "files", cch.Len(), "bytes", cch.Bytes(), "took", time.Since(indexStart).String())
 
 	dataset, path, err := activeDataset(os.Getenv("TILE_DATA_DIR"))
 	if err != nil {
@@ -97,6 +101,12 @@ func runServe(log *slog.Logger) error {
 		return fmt.Errorf("active PMTiles: %w", err)
 	}
 	defer bundleSource.Close()
+	check := &datasetCheck{}
+	checkFile, err := os.Open(path)
+	if err != nil {
+		return fmt.Errorf("active PMTiles: %w", err)
+	}
+	defer checkFile.Close()
 
 	terrain, terrainReader, err := openTerrain(os.Getenv("TILE_DATA_DIR"), log)
 	if err != nil {
@@ -129,6 +139,7 @@ func runServe(log *slog.Logger) error {
 		BundleTimeout:    envDuration("BUNDLE_REQUEST_TIMEOUT", 60*time.Second),
 		RatePerSec:       envFloat("RATE_LIMIT_PER_SEC", 20),
 		Burst:            envFloat("RATE_LIMIT_BURST", 120),
+		Gauges:           check.gauges(),
 		Logger:           log,
 	}, client, cch)
 
@@ -151,12 +162,56 @@ func runServe(log *slog.Logger) error {
 		_ = httpSrv.Shutdown(shutCtx)
 	}()
 
+	if rate := envInt64("DATASET_CHECK_BYTES_PER_SEC", defaultDatasetCheckRate); rate > 0 {
+		go check.run(ctx, log, checkFile, dataset, rate)
+	}
+
 	log.Info("map api listening", "addr", httpSrv.Addr, "dataset", dataset.Version, "version", version)
 	if err := httpSrv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	log.Info("shutdown complete")
 	return nil
+}
+
+// defaultDatasetCheckRate reads an 80 GB planet in under three hours, at about a
+// quarter of what the disk gave the check when every start waited for it.
+const defaultDatasetCheckRate = 8 << 20
+
+// datasetCheck is the outcome of hashing the served archive in the background.
+// Bootstrap accepts an archive it verified before without reading it again; this
+// is what notices one that has gone bad since.
+type datasetCheck struct{ ok, failed atomic.Bool }
+
+func (c *datasetCheck) gauges() map[string]func() float64 {
+	gauge := func(b *atomic.Bool) func() float64 {
+		return func() float64 {
+			if b.Load() {
+				return 1
+			}
+			return 0
+		}
+	}
+	return map[string]func() float64{
+		"mapapi_dataset_check_ok":     gauge(&c.ok),
+		"mapapi_dataset_check_failed": gauge(&c.failed),
+	}
+}
+
+// run reports and keeps serving: most of a damaged archive is still good, and
+// taking the map away from everyone is worse than a few bad tiles.
+func (c *datasetCheck) run(ctx context.Context, log *slog.Logger, r io.Reader, m *tilesync.Manifest, bytesPerSec int64) {
+	start := time.Now()
+	err := tilesync.CheckDigest(ctx, r, m, bytesPerSec)
+	switch {
+	case err == nil:
+		c.ok.Store(true)
+		log.Info("dataset check passed", "dataset", m.Version, "took", time.Since(start).Round(time.Second).String())
+	case ctx.Err() != nil: // shutting down
+	default:
+		c.failed.Store(true)
+		log.Error("dataset check failed; the archive on disk is damaged and should be installed again", "dataset", m.Version, "err", err.Error())
+	}
 }
 
 // openTerrain opens the optional terrain DEM. Absent is fine (the /terrain

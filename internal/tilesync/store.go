@@ -101,6 +101,9 @@ func (s *Store) WriteRelease(m *Manifest, manifestBytes, sig, artifactPart strin
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
 	}
+	if err := s.markUnverified(safe); err != nil {
+		return err
+	}
 	// Move the verified artifact into place atomically (same filesystem).
 	dst := filepath.Join(dir, pmtilesName)
 	if err := os.Rename(artifactPart, dst); err != nil {
@@ -116,8 +119,42 @@ func (s *Store) WriteRelease(m *Manifest, manifestBytes, sig, artifactPart strin
 }
 
 // ValidateRelease re-verifies a release directory end to end: signature, manifest
-// structure, artifact digest, and PMTiles header against the manifest.
+// structure, artifact digest, and PMTiles header against the manifest. It reads
+// the whole artifact. A pass is recorded beside it, so TrustRelease can accept
+// the same file later without reading it again.
 func (s *Store) ValidateRelease(safe string) (*Manifest, error) {
+	m, err := s.readManifest(safe)
+	if err != nil {
+		return nil, err
+	}
+	art := s.PMTilesPathFor(safe)
+	before, err := fingerprintOf(art)
+	if err != nil {
+		return nil, err
+	}
+	if err := verifyDigest(art, m); err != nil {
+		if errors.Is(err, ErrDigest) {
+			// An earlier pass no longer speaks for this file.
+			err = errors.Join(err, s.markUnverified(safe))
+		}
+		return nil, err
+	}
+	if err := VerifyPMTilesAgainstManifest(art, m); err != nil {
+		return nil, err
+	}
+	// Only a file that held still while it was read is the file that was hashed.
+	if after, err := fingerprintOf(art); err != nil {
+		return nil, err
+	} else if after != before {
+		return nil, errors.New("verify: artifact changed while it was being read")
+	}
+	s.recordVerified(safe, m, before, verifiedByDigest)
+	return m, nil
+}
+
+// readManifest reads a release's manifest and checks its signature and
+// structure, but not the artifact.
+func (s *Store) readManifest(safe string) (*Manifest, error) {
 	dir := s.releaseDir(safe)
 	mb, err := os.ReadFile(filepath.Join(dir, manifestName))
 	if err != nil {
@@ -134,18 +171,7 @@ func (s *Store) ValidateRelease(safe string) (*Manifest, error) {
 			return nil, err
 		}
 	}
-	m, err := ParseManifest(mb)
-	if err != nil {
-		return nil, err
-	}
-	art := filepath.Join(dir, pmtilesName)
-	if err := verifyDigest(art, m); err != nil {
-		return nil, err
-	}
-	if err := VerifyPMTilesAgainstManifest(art, m); err != nil {
-		return nil, err
-	}
-	return m, nil
+	return ParseManifest(mb)
 }
 
 // Activate points current at the release and writes the active pointer. Both
@@ -190,7 +216,8 @@ func (s *Store) swapSymlink(safe string) error {
 	return nil
 }
 
-// ReadActive returns the manifest of the currently active release, if any.
+// ReadActive returns the manifest of the currently active release, if any, after
+// validating the whole release (see ValidateRelease).
 func (s *Store) ReadActive() (*Manifest, error) {
 	raw, err := os.ReadFile(filepath.Join(s.root, activeFile))
 	if err != nil {

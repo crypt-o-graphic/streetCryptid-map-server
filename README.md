@@ -335,10 +335,13 @@ replica and Recreate: this cache is single-writer, not a shared multi-pod index.
 The previous emptyDir default did not survive pod replacement.
 
 Each immutable `.bundle` file atomically contains its key, size, SHA-256 and
-payload. Startup verifies those records, restores LRU from last-access mtimes,
-removes corrupt/incomplete cache-owned files and trims to the configured byte
-budget. Legacy unindexed `.scb1gz` files are removed once. Reads recheck integrity
-and use a seekable file view, not a whole-response `ReadFile`. Active readers pin
+payload. Startup lists the directory without opening the files: it takes sizes and
+LRU order (last-access mtimes) from it, removes incomplete cache-owned files and
+trims to the configured byte budget, so it does not take longer as the cache
+grows. Until its first read a file restored this way counts with its record, a
+few hundred bytes over its payload. Legacy unindexed `.scb1gz` files are removed
+once. Every read checks the record and the SHA-256 first, drops a corrupt file and
+rebuilds it, and uses a seekable file view, not a whole-response `ReadFile`. Active readers pin
 entries; eviction never drops their byte accounting or invalidates a transfer.
 If all eviction candidates are pinned, insertion fails explicitly. IO failures
 are reported, not silently treated as successful persistence. The index also
@@ -459,6 +462,37 @@ Every release is verified end to end: Ed25519 signature over the exact
 metadata. A failed download/signature/hash leaves the active release untouched;
 at least two releases are retained for rollback. The signing private key never
 enters the cluster.
+
+### What a start checks
+
+The Deployment is `Recreate`, so nobody has tiles between the old pod stopping
+and the new one being Ready. Reading an 80 GB archive in that window took 41
+minutes, so a start does not do it again for a file that was verified before.
+
+Whatever verifies a release in full (an import, a staged download, `tiles
+verify`) writes `verified.json` beside the archive: its SHA-256 and the size,
+mtime and inode of the file that had it. A start accepts the release when the
+manifest (and its signature, with a key configured), the PMTiles header and that
+record all match the file. Otherwise it reads the whole archive, as before: a
+release without a record, a file that was replaced, copied or written to, or one
+that has failed its digest since. An import writes the record while the old pod
+still serves, so a bake's restart is short too.
+
+A release that was active before these records existed has none. Every version
+hashed a release in full before activating it, so the first start accepts it if
+the archive was last written no later than `activated_at` in `active.json`, and
+writes the record.
+
+What a start can no longer see is damage that leaves size, mtime and inode as
+they were, such as a failing disk. The server looks for that after it is
+listening: it hashes the archive once per start, in the background, at
+`DATASET_CHECK_BYTES_PER_SEC` (`api.datasetCheckBytesPerSec`, 8 MiB/s: under
+three hours for 80 GB; 0 turns it off). `mapapi_dataset_check_ok` becomes 1 when it
+passes. On a mismatch or a read error `mapapi_dataset_check_failed` becomes 1, an
+error is logged, and the server keeps serving. The cure is to install the release
+again (for a bake, delete `staging/bake-<run>/installed.json` first, or the
+importer takes the release for installed). Run `tiles verify` with the tile volume mounted writable to check on
+demand; a failure there also stops later starts from trusting the file.
 
 ### In-cluster bake (no external download)
 
@@ -599,7 +633,7 @@ One static, non-root, distroless image; four subcommands:
 streetcryptid-map-server serve            # the public API
 streetcryptid-map-server tiles bootstrap  # init container
 streetcryptid-map-server tiles watch      # updater sidecar
-streetcryptid-map-server tiles verify     # verify the active local release
+streetcryptid-map-server tiles verify     # hash the whole active release and record the result
 streetcryptid-map-server tiles import-terrain <file> [version]  # install a terrain bake
 ```
 

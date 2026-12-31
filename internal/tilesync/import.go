@@ -96,6 +96,13 @@ func (s *Store) ImportLocalRelease(pmtilesPath, version string) (*Manifest, erro
 		return nil, err
 	}
 	dst := filepath.Join(dir, pmtilesName)
+	// A retry can name the artifact already in place: nothing is replaced then,
+	// and the record of the first attempt still describes it.
+	if !samePath(pmtilesPath, dst) {
+		if err := s.markUnverified(safe); err != nil {
+			return nil, err
+		}
+	}
 	if err := moveOrCopy(pmtilesPath, dst); err != nil {
 		return nil, fmt.Errorf("import: place artifact: %w", err)
 	}
@@ -129,18 +136,16 @@ func hashFile(path string) (int64, string, error) {
 	return fi.Size(), hex.EncodeToString(h.Sum(nil)), nil
 }
 
+func samePath(a, b string) bool {
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	return errA == nil && errB == nil && absA == absB
+}
+
 // moveOrCopy renames src to dst, falling back to a streaming copy when the two
 // live on different filesystems (the bake scratch volume vs the tile volume).
 func moveOrCopy(src, dst string) error {
-	srcAbs, err := filepath.Abs(src)
-	if err != nil {
-		return err
-	}
-	dstAbs, err := filepath.Abs(dst)
-	if err != nil {
-		return err
-	}
-	if srcAbs == dstAbs {
+	if samePath(src, dst) {
 		return nil
 	}
 	if err := os.Rename(src, dst); err == nil {

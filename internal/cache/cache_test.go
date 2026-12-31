@@ -16,12 +16,14 @@ import (
 
 func TestRestartRestoresIntegrityAndLRU(t *testing.T) {
 	dir := t.TempDir()
-	c, err := New(dir, 12)
+	// Large next to a file's own record, which a restart counts too.
+	const size = 64 << 10
+	c, err := New(dir, 3*size)
 	if err != nil {
 		t.Fatal(err)
 	}
 	for _, key := range []string{"a", "b", "c"} {
-		if err := c.Put(key, bytes.Repeat([]byte(key), 4)); err != nil {
+		if err := c.Put(key, bytes.Repeat([]byte(key), size)); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -35,18 +37,19 @@ func TestRestartRestoresIntegrityAndLRU(t *testing.T) {
 	if _, ok := c.Get("a"); !ok {
 		t.Fatal("missing a")
 	}
-	restored, err := New(dir, 8)
+	const budget = 2*size + 4096
+	restored, err := New(dir, budget)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if restored.Bytes() != 8 {
+	if restored.Bytes() < 2*size || restored.Bytes() > budget {
 		t.Fatal(restored.Bytes())
 	}
 	if _, ok := restored.Get("b"); ok {
 		t.Fatal("LRU ordering not restored")
 	}
 	for _, key := range []string{"a", "c"} {
-		if got, ok := restored.Get(key); !ok || len(got) != 4 {
+		if got, ok := restored.Get(key); !ok || len(got) != size {
 			t.Fatal("lost valid entry", key)
 		}
 	}
@@ -56,7 +59,7 @@ func TestCorruptionRestartAndLiveRead(t *testing.T) {
 	for _, restart := range []bool{false, true} {
 		t.Run(fmtBool(restart), func(t *testing.T) {
 			dir := t.TempDir()
-			c, err := New(dir, 100)
+			c, err := New(dir, 1<<10)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -77,14 +80,13 @@ func TestCorruptionRestartAndLiveRead(t *testing.T) {
 			}
 			f.Close()
 			if restart {
-				c, err = New(dir, 100)
+				c, err = New(dir, 1<<10)
 				if err != nil {
 					t.Fatal(err)
 				}
-			} else {
-				if _, err := c.Open("k"); !errors.Is(err, ErrCorrupt) {
-					t.Fatalf("error = %v", err)
-				}
+			}
+			if _, err := c.Open("k"); !errors.Is(err, ErrCorrupt) {
+				t.Fatalf("error = %v", err)
 			}
 			if c.Bytes() != 0 {
 				t.Fatal("corrupt entry still counted")
@@ -342,5 +344,67 @@ func TestParallelPutsStayInsideBudget(t *testing.T) {
 	}
 	if onDisk > budget+int64(len(files))*4104 {
 		t.Fatalf("%d bytes on disk for a %d byte budget", onDisk, budget)
+	}
+}
+
+// Starting must not depend on how much is cached, so New may not read bundles.
+// Unreadable files prove it did not try; they still count and still get evicted.
+func TestRestartOpensNoBundle(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads files whatever their mode")
+	}
+	dir := t.TempDir()
+	c, err := New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"a", "b"} {
+		if err := c.Put(key, bytes.Repeat([]byte(key), 4096)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(dir, fileFor(key)), 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	restored, err := New(dir, 1<<20)
+	if err != nil {
+		t.Fatalf("New read a bundle: %v", err)
+	}
+	if restored.Len() != 2 || restored.Bytes() < 2*4096 {
+		t.Fatalf("indexed %d files, %d bytes", restored.Len(), restored.Bytes())
+	}
+	// Over budget, the restored files go without being opened either.
+	small, err := New(dir, 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files, err := os.ReadDir(dir); err != nil || small.Len() != 0 || len(files) != 0 {
+		t.Fatalf("%d indexed, %d on disk: %v", small.Len(), len(files), err)
+	}
+}
+
+// A file restored but not opened yet has an unknown hash. Writing its key again
+// keeps it; once it has been opened, a different value is a collision as before.
+func TestPutOverRestoredEntry(t *testing.T) {
+	dir := t.TempDir()
+	c, err := New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("k", []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	c, err = New(dir, 1<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Put("k", []byte("value")); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := c.Get("k"); !ok || string(got) != "value" {
+		t.Fatalf("%q %v", got, ok)
+	}
+	if err := c.Put("k", []byte("other")); err == nil {
+		t.Fatal("collision accepted after the file was opened")
 	}
 }

@@ -45,6 +45,7 @@
         "trustedProxyCIDRs": { "type": "string" },
         "bundleQueueWait": { "type": "string" },
         "bundleMaxBytes": { "type": "integer", "minimum": 1 },
+        "datasetCheckBytesPerSec": { "type": "integer", "minimum": 0 },
         "cache": {
           "type": "object",
           "properties": {
