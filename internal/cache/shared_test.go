@@ -107,6 +107,23 @@ func TestUseByOnePodCountsForAll(t *testing.T) {
 	}
 }
 
+func TestUnreadableBundleAffectsOnlyItself(t *testing.T) {
+	dir := t.TempDir()
+	c := openPods(t, dir, 1<<20, 1)[0]
+	// A link to itself cannot be opened, not even by root.
+	name := fileFor("damaged")
+	if err := os.Symlink(name, filepath.Join(dir, name)); err != nil {
+		t.Fatal(err)
+	}
+	put(t, c, "k", 1000)
+	if _, ok := c.Get("k"); !ok {
+		t.Error("missing the bundle stored beside an unreadable one")
+	}
+	if _, err := c.Open("damaged"); err == nil || errors.Is(err, os.ErrNotExist) {
+		t.Errorf("unreadable bundle: %v, want its error", err)
+	}
+}
+
 func TestEvictionByAnotherPod(t *testing.T) {
 	dir := t.TempDir()
 	pods := openPods(t, dir, 1000, 2)

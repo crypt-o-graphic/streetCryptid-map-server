@@ -187,16 +187,14 @@ func (c *Cache) sync() (pending int64, err error) {
 			continue
 		}
 		info, err := file.Info()
-		switch {
-		case errors.Is(err, os.ErrNotExist): // committed since the listing
-		case err != nil:
-			return 0, err
-		case time.Since(info.ModTime()) < staleWrite:
+		if err != nil {
+			logUnreadable(name, err)
+			continue
+		}
+		if time.Since(info.ModTime()) < staleWrite {
 			pending += info.Size()
-		default:
-			if err := c.remove(name); err != nil {
-				return 0, err
-			}
+		} else if err := c.remove(name); err != nil {
+			return 0, err
 		}
 	}
 
@@ -217,17 +215,24 @@ func (c *Cache) sync() (pending int64, err error) {
 	c.mu.Unlock()
 	for _, name := range unknown {
 		e, err := c.peek(name)
-		if errors.Is(err, os.ErrNotExist) || errors.Is(err, ErrCorrupt) {
-			continue
-		}
 		if err != nil {
-			return 0, err
+			logUnreadable(name, err)
+			continue
 		}
 		c.mu.Lock()
 		c.addLocked(name, e)
 		c.mu.Unlock()
 	}
 	return pending, nil
+}
+
+// logUnreadable reports a file that a write skips: another process's file must not
+// make every write here fail. One that has just gone is no error, and peek has
+// dealt with a corrupt one.
+func logUnreadable(name string, err error) {
+	if !errors.Is(err, os.ErrNotExist) && !errors.Is(err, ErrCorrupt) {
+		slog.Error("cannot read a file in the bundle cache", "file", name, "err", err)
+	}
 }
 
 // peek reads the index record of a file that another process stored. The payload
