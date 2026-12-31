@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"path/filepath"
-	"time"
 )
 
 // ImportLocal installs a locally-baked PMTiles file as the active release. It is
@@ -23,21 +22,18 @@ func (s *Syncer) ImportLocal(ctx context.Context, pmtilesPath, version string) (
 	if err := s.st.EnsureLayout(); err != nil {
 		return nil, err
 	}
-	lock, err := Lock(s.cfg.DataDir, 5*time.Minute, 30*time.Minute)
+	install, err := Lock(ctx, s.cfg.DataDir, installLock)
 	if err != nil {
 		return nil, err
 	}
-	defer lock.Unlock()
+	defer install.Unlock()
 
 	m, err := s.st.ImportLocalRelease(pmtilesPath, version)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.st.Activate(m); err != nil {
+	if err := s.activate(ctx, m); err != nil {
 		return nil, err
-	}
-	if err := s.st.Prune(s.cfg.RetainReleases); err != nil {
-		s.log.Warn("prune after import failed", "err", err.Error())
 	}
 	s.log.Info("imported and activated local release", "version", m.Version, "zoom", fmt.Sprintf("%d-%d", m.MinZoom, m.MaxZoom))
 
@@ -55,7 +51,7 @@ func (s *Syncer) ImportLocal(ctx context.Context, pmtilesPath, version string) (
 // ImportLocalRelease verifies a baked PMTiles file, builds a `local:` manifest
 // from its header, and writes it into a versioned release directory. The file is
 // moved into place (or copied if it lives on another filesystem). The caller
-// holds the volume lock.
+// holds installLock.
 func (s *Store) ImportLocalRelease(pmtilesPath, version string) (*Manifest, error) {
 	info, err := readPMTilesInfo(pmtilesPath)
 	if err != nil {

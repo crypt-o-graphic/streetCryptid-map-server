@@ -51,9 +51,9 @@ func installTestDataset(t *testing.T) (string, string) {
 	return root, path
 }
 
-func TestActiveDatasetPinsRelease(t *testing.T) {
+func TestServedDatasetPinsRelease(t *testing.T) {
 	root, path := installTestDataset(t)
-	m, got, err := activeDataset(root)
+	m, got, err := servedDataset(root, "")
 	if err != nil || got != path || m.Version != "release-1" {
 		t.Fatalf("%v %s %v", m, got, err)
 	}
@@ -63,13 +63,41 @@ func TestActiveDatasetPinsRelease(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Close()
+
+	// A pod keeps to its release when another one becomes active.
+	pod := t.TempDir()
+	if err := tilesync.NewStore(root, nil).Pin(pod, m); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(`{"version":"release-2","safe_dir":"release-2"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if m, got, err = servedDataset(root, pod); err != nil || got != path || m.Version != "release-1" {
+		t.Fatalf("after another release became active: %v %s %v", m, got, err)
+	}
+	if real, err := filepath.EvalSymlinks(filepath.Join(pod, "current", "planet.pmtiles")); err != nil || !sameFile(t, real, path) {
+		t.Fatalf("Martin would open %s, %v, want %s", real, err, path)
+	}
 }
 
-func TestActiveDatasetFailsClosed(t *testing.T) {
-	if _, _, err := activeDataset(""); err == nil {
+func sameFile(t *testing.T, a, b string) bool {
+	t.Helper()
+	fa, err := os.Stat(a)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fb, err := os.Stat(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return os.SameFile(fa, fb)
+}
+
+func TestServedDatasetFailsClosed(t *testing.T) {
+	if _, _, err := servedDataset("", ""); err == nil {
 		t.Fatal("unknown dataset accepted")
 	}
-	if _, _, err := activeDataset(t.TempDir()); err == nil {
+	if _, _, err := servedDataset(t.TempDir(), ""); err == nil {
 		t.Fatal("missing pointer accepted")
 	}
 	for _, pointer := range []string{
@@ -83,7 +111,7 @@ func TestActiveDatasetFailsClosed(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(root, "active.json"), []byte(pointer), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, err := activeDataset(root); err == nil {
+		if _, _, err := servedDataset(root, ""); err == nil {
 			t.Fatal("invalid pointer accepted", pointer)
 		}
 	}
@@ -92,7 +120,7 @@ func TestActiveDatasetFailsClosed(t *testing.T) {
 	if err := os.WriteFile(path, []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := activeDataset(root); err == nil {
+	if _, _, err := servedDataset(root, ""); err == nil {
 		t.Fatal("partial artifact accepted")
 	}
 	root, path = installTestDataset(t)
@@ -104,7 +132,7 @@ func TestActiveDatasetFailsClosed(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.Close()
-	if _, _, err := activeDataset(root); err == nil {
+	if _, _, err := servedDataset(root, ""); err == nil {
 		t.Fatal("header/manifest mismatch accepted")
 	}
 }

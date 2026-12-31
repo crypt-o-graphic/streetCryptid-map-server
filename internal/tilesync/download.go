@@ -56,8 +56,14 @@ func (d *Downloader) DownloadArtifact(ctx context.Context, m *Manifest, partPath
 	var start int64
 	if fi, err := os.Stat(partPath); err == nil {
 		start = fi.Size()
-		if start > m.Size {
-			// Corrupt/oversized partial; restart clean.
+		if start == m.Size {
+			// Complete: an earlier run was stopped while it checked the file.
+			if _, err := verifyDigest(partPath, m); err == nil {
+				return nil
+			}
+		}
+		if start >= m.Size {
+			// Nothing to resume, and not the artifact; restart clean.
 			os.Remove(partPath)
 			start = 0
 		}

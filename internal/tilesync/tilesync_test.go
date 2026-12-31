@@ -10,11 +10,11 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -46,11 +46,13 @@ func synthPMTiles(minZoom, maxZoom int) []byte {
 }
 
 type artifactServer struct {
-	srv      *httptest.Server
-	manifest []byte
-	sig      []byte
-	pmtiles  []byte
-	rangeReq int
+	srv       *httptest.Server
+	manifest  []byte
+	sig       []byte
+	pmtiles   []byte
+	rangeReq  int
+	downloads atomic.Int32
+	slow      chan struct{} // if set, a download starts only once it is closed
 }
 
 func newArtifactServer(t *testing.T, priv ed25519.PrivateKey, version string, minZoom, maxZoom int) *artifactServer {
@@ -80,18 +82,14 @@ func newArtifactServer(t *testing.T, priv ed25519.PrivateKey, version string, mi
 	mux.HandleFunc("/manifest.json", func(w http.ResponseWriter, r *http.Request) { w.Write(as.manifest) })
 	mux.HandleFunc("/manifest.sig", func(w http.ResponseWriter, r *http.Request) { w.Write(as.sig) })
 	mux.HandleFunc("/planet.pmtiles", func(w http.ResponseWriter, r *http.Request) {
-		if rng := r.Header.Get("Range"); rng != "" {
-			as.rangeReq++
-			var start int
-			fmt.Sscanf(rng, "bytes=%d-", &start)
-			if start < len(as.pmtiles) {
-				w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(as.pmtiles)-1, len(as.pmtiles)))
-				w.WriteHeader(http.StatusPartialContent)
-				w.Write(as.pmtiles[start:])
-				return
-			}
+		as.downloads.Add(1)
+		if as.slow != nil {
+			<-as.slow
 		}
-		w.Write(as.pmtiles)
+		if r.Header.Get("Range") != "" {
+			as.rangeReq++
+		}
+		http.ServeContent(w, r, "planet.pmtiles", time.Time{}, bytes.NewReader(as.pmtiles))
 	})
 	return as
 }
@@ -245,6 +243,24 @@ func TestResumableDownload(t *testing.T) {
 	got, _ := os.ReadFile(part)
 	if !bytes.Equal(got, as.pmtiles) {
 		t.Fatal("resumed file bytes differ")
+	}
+
+	// Stopped while it checked the complete file: nothing is left to download.
+	before := as.downloads.Load()
+	if err := s.dl.DownloadArtifact(context.Background(), m, part); err != nil {
+		t.Fatalf("complete file: %v", err)
+	}
+	if n := as.downloads.Load() - before; n != 0 {
+		t.Fatalf("%d downloads of a complete file", n)
+	}
+	// Complete, but not the artifact: start over.
+	got[len(got)-1] ^= 1
+	os.WriteFile(part, got, 0o600)
+	if err := s.dl.DownloadArtifact(context.Background(), m, part); err != nil {
+		t.Fatalf("spoilt file: %v", err)
+	}
+	if got, _ = os.ReadFile(part); !bytes.Equal(got, as.pmtiles) {
+		t.Fatal("spoilt file kept")
 	}
 }
 

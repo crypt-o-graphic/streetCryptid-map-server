@@ -1,58 +1,81 @@
 package tilesync
 
 import (
-	"errors"
+	"context"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"time"
 )
 
-// FileLock is a best-effort exclusive lock on the tile volume, used so bootstrap
-// and the updater never mutate releases concurrently. It is an O_EXCL lockfile
-// with a staleness timeout; init containers run to completion before sidecars
-// start, so contention is rare, but the lock prevents a racing updater from
-// corrupting an activation.
+// The pods, their updaters and the import jobs all work on one tile volume, and
+// take turns by locking these files on it. Neither is ever removed. Whoever needs
+// both takes installLock first.
+const (
+	// installLock is held to download or import a release, which can take hours.
+	// A pod that starts waits for it only if it has nothing to serve.
+	installLock = ".install.lock"
+	// startLock is held by a pod while it checks the release it will serve, and
+	// by whoever changes which release that is.
+	startLock = ".start.lock"
+)
+
+const lockRetry = 200 * time.Millisecond
+
+// FileLock is an exclusive lock between processes, on one node or in different
+// containers. The kernel drops it when its holder dies, so a lock that is held
+// has a live owner: waiting for it is always right, and breaking it never is.
+// It is also dropped with the last reference to it, so keep one until Unlock.
 type FileLock struct {
-	path string
+	f *os.File
 }
 
-// Lock acquires the volume lock, retrying until timeout. A lock older than
-// staleAfter is broken (a previous holder crashed without releasing).
-func Lock(root string, timeout, staleAfter time.Duration) (*FileLock, error) {
-	path := filepath.Join(root, lockFile)
-	deadline := time.Now().Add(timeout)
-	for {
-		f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if err == nil {
-			fmt.Fprintf(f, "%d %s\n", os.Getpid(), nowRFC3339())
+// Lock takes the named lock on the volume at root. While another process has it,
+// Lock waits, until ctx is done.
+func Lock(ctx context.Context, root, name string) (*FileLock, error) {
+	f, err := os.OpenFile(filepath.Join(root, name), os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, err
+	}
+	for waiting := false; ; waiting = true {
+		locked, err := tryLock(f, exclusive)
+		if err != nil {
 			f.Close()
-			return &FileLock{path: path}, nil
+			return nil, fmt.Errorf("lock %s: %w", name, err)
 		}
-		if !errors.Is(err, os.ErrExist) {
-			return nil, err
+		if locked {
+			return &FileLock{f: f}, nil
 		}
-		if fi, statErr := os.Stat(path); statErr == nil {
-			if time.Since(fi.ModTime()) > staleAfter {
-				os.Remove(path) // break a stale lock
-				continue
-			}
+		if !waiting {
+			slog.Info("waiting for another process on the tile volume", "lock", name)
 		}
-		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("lock: timed out after %s", timeout)
+		select {
+		case <-ctx.Done():
+			f.Close()
+			return nil, fmt.Errorf("lock %s is held by another process: %w", name, ctx.Err())
+		case <-time.After(lockRetry):
 		}
-		time.Sleep(200 * time.Millisecond)
 	}
 }
 
 // Unlock releases the lock.
-func (l *FileLock) Unlock() error {
-	if l == nil {
-		return nil
+func (l *FileLock) Unlock() error { return l.f.Close() }
+
+// Hold marks the release in dir as in use, by any number of pods, until Unlock:
+// Prune keeps it.
+func Hold(dir string) (*FileLock, error) {
+	f, err := os.Open(dir)
+	if err != nil {
+		return nil, err
 	}
-	err := os.Remove(l.path)
-	if errors.Is(err, os.ErrNotExist) {
-		return nil
+	locked, err := tryLock(f, shared)
+	if err == nil && !locked {
+		err = fmt.Errorf("release %s is being removed", filepath.Base(dir))
 	}
-	return err
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return &FileLock{f: f}, nil
 }
