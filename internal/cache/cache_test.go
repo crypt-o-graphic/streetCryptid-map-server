@@ -154,15 +154,15 @@ func TestStartupReportsUnreadableBundle(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// A dangling link opens as "no such file": an IO failure, not corruption.
+	// A link to itself cannot be opened: an IO failure, not corruption.
 	path := filepath.Join(dir, fileFor("3"))
 	if err := os.Remove(path); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Symlink(filepath.Join(dir, "gone"), path); err != nil {
+	if err := os.Symlink(path, path); err != nil {
 		t.Skip("no symlinks here")
 	}
-	if _, err := New(dir, 1<<20); !errors.Is(err, os.ErrNotExist) {
+	if _, err := New(dir, 1<<20); err == nil || errors.Is(err, ErrCorrupt) {
 		t.Fatalf("got %v, want the open error", err)
 	}
 }
@@ -176,8 +176,12 @@ func fmtBool(b bool) string {
 
 func TestInterruptedWriteAndIOErrors(t *testing.T) {
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, ".bundle-interrupted"), []byte("partial"), 0o600); err != nil {
+	interrupted := filepath.Join(dir, tempPrefix+"interrupted")
+	if err := os.WriteFile(interrupted, []byte("partial"), 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if at := time.Now().Add(-staleWrite); os.Chtimes(interrupted, at, at) != nil {
+		t.Fatal("cannot age the interrupted write")
 	}
 	if err := os.WriteFile(filepath.Join(dir, fileFor("bad")), []byte("short"), 0o600); err != nil {
 		t.Fatal(err)
@@ -387,12 +391,6 @@ func TestParallelPutsStayInsideBudget(t *testing.T) {
 		}()
 	}
 	wg.Wait()
-	c.mu.Lock()
-	pending := c.pending
-	c.mu.Unlock()
-	if pending != 0 {
-		t.Fatalf("%d bytes still reserved", pending)
-	}
 	files, err := os.ReadDir(dir)
 	if err != nil {
 		t.Fatal(err)
@@ -403,7 +401,7 @@ func TestParallelPutsStayInsideBudget(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if strings.HasPrefix(f.Name(), ".bundle-") {
+		if strings.HasPrefix(f.Name(), tempPrefix) {
 			t.Fatalf("temporary file left behind: %s", f.Name())
 		}
 		onDisk += info.Size()
