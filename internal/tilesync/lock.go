@@ -62,8 +62,8 @@ func Lock(ctx context.Context, root, name string) (*FileLock, error) {
 // Unlock releases the lock.
 func (l *FileLock) Unlock() error { return l.f.Close() }
 
-// Hold marks the release in dir as in use, by any number of pods, until Unlock:
-// Prune keeps it.
+// Hold marks the release in dir as in use, by any number of processes, until
+// Unlock: Prune keeps it.
 func Hold(dir string) (*FileLock, error) {
 	f, err := os.Open(dir)
 	if err != nil {

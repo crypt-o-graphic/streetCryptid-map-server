@@ -482,7 +482,8 @@ workstation/CI job bakes `planet.pmtiles` and publishes a signed manifest
 Every release is verified end to end: Ed25519 signature over the exact
 `manifest.json` bytes, size, SHA-256, PMTiles zoom range, and OpenMapTiles
 metadata. A failed download/signature/hash leaves the active release untouched;
-at least two releases are retained for rollback. The signing private key never
+at least two releases are retained for rollback. An older one that a pod still
+serves is removed later, before the next update. The signing private key never
 enters the cluster.
 
 ### Checking the planet
@@ -643,13 +644,15 @@ European Union and ESA; all rights reserved".
 
 ## The binary
 
-One static, non-root, distroless image; four subcommands:
+One static, non-root, distroless image; its subcommands:
 
 ```
 streetcryptid-map-server serve            # the public API
 streetcryptid-map-server tiles bootstrap  # init container
 streetcryptid-map-server tiles watch      # updater sidecar
 streetcryptid-map-server tiles verify     # verify the active local release
+streetcryptid-map-server tiles prune      # remove old releases that no pod serves
+streetcryptid-map-server tiles import <file> [version]          # install a planet bake
 streetcryptid-map-server tiles import-terrain <file> [version]  # install a terrain bake
 ```
 

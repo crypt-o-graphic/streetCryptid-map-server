@@ -24,6 +24,7 @@ import uuid
 
 LOG = logging.getLogger("planet-bake")
 JAR = Path(os.environ.get("PLANETILER_JAR", "/app/planetiler.jar"))
+TILES = ("/usr/local/bin/streetcryptid-map-server", "tiles")
 PART_SIZE = 64 << 20
 MAX_JSON = 8 << 20
 RUN_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,119}\Z")
@@ -514,10 +515,11 @@ def import_ready(store: Store) -> None:
             output = existing
         else:
             output = work / "planet.pmtiles"
+            # An old release that a pod still served at the last import may be free
+            # by now, and this one needs its room.
+            subprocess.run([*TILES, "prune"], check=True)
             store.download(f"runs/{run_id}/planet.pmtiles", record, output)
-        subprocess.run([
-            "/usr/local/bin/streetcryptid-map-server", "tiles", "import", str(output), run_id,
-        ], check=True)
+        subprocess.run([*TILES, "import", str(output), run_id], check=True)
         atomic_json(marker, manifest)
         LOG.info("build %s imported and deployment notified", run_id)
 

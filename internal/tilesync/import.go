@@ -28,11 +28,16 @@ func (s *Syncer) ImportLocal(ctx context.Context, pmtilesPath, version string) (
 	}
 	defer install.Unlock()
 
+	source, err := s.receive(ctx, pmtilesPath)
+	if err != nil {
+		return nil, fmt.Errorf("import: %w", err)
+	}
+	defer source.Unlock()
 	m, err := s.st.ImportLocalRelease(pmtilesPath, version)
 	if err != nil {
 		return nil, err
 	}
-	if err := s.activate(ctx, m); err != nil {
+	if err := s.whenNoneStarts(ctx, func() error { return s.activateLocked(m) }); err != nil {
 		return nil, err
 	}
 	s.log.Info("imported and activated local release", "version", m.Version, "zoom", fmt.Sprintf("%d-%d", m.MinZoom, m.MaxZoom))
@@ -46,6 +51,40 @@ func (s *Syncer) ImportLocal(ctx context.Context, pmtilesPath, version string) (
 		}
 	}
 	return m, nil
+}
+
+// receive prepares the volume for an import of the archive at path, and keeps the
+// archive from being pruned until Unlock: it may lie in a release directory already,
+// as it does after a failed import. The caller holds installLock.
+func (s *Syncer) receive(ctx context.Context, path string) (*FileLock, error) {
+	path, err := realPath(path)
+	if err != nil {
+		return nil, err
+	}
+	root, err := realPath(s.cfg.DataDir)
+	if err != nil {
+		return nil, err
+	}
+	source, err := Hold(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	// Only an archive from elsewhere is copied and takes room.
+	if rel, err := filepath.Rel(root, path); err != nil || !filepath.IsLocal(rel) {
+		if err := s.Prune(ctx); err != nil {
+			source.Unlock()
+			return nil, err
+		}
+	}
+	return source, nil
+}
+
+func realPath(path string) (string, error) {
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return "", err
+	}
+	return filepath.EvalSymlinks(abs)
 }
 
 // ImportLocalRelease verifies a baked PMTiles file, builds a `local:` manifest

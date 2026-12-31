@@ -129,10 +129,7 @@ func (s *Syncer) Bootstrap(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("bootstrap: cannot obtain a valid release: %w", err)
 	}
-	if err := s.stageRelease(ctx, m, mb, sig); err != nil {
-		return fmt.Errorf("bootstrap: %w", err)
-	}
-	if err := s.activate(ctx, m); err != nil {
+	if err := s.install(ctx, m, mb, sig, s.activateLocked); err != nil {
 		return fmt.Errorf("bootstrap: %w", err)
 	}
 	return s.st.Pin(s.cfg.PodDir, m)
@@ -158,14 +155,15 @@ func (s *Syncer) activatePending() (*Manifest, error) {
 	return m, nil
 }
 
-// activate makes m the active release once no pod is checking one.
-func (s *Syncer) activate(ctx context.Context, m *Manifest) error {
+// whenNoneStarts runs f once no pod is checking the release it will serve, and
+// lets none begin meanwhile.
+func (s *Syncer) whenNoneStarts(ctx context.Context, f func() error) error {
 	start, err := Lock(ctx, s.cfg.DataDir, startLock)
 	if err != nil {
 		return err
 	}
 	defer start.Unlock()
-	return s.activateLocked(m)
+	return f()
 }
 
 func (s *Syncer) activateLocked(m *Manifest) error {
@@ -173,20 +171,38 @@ func (s *Syncer) activateLocked(m *Manifest) error {
 		return err
 	}
 	s.log.Info("activated release", "version", m.Version)
-	if err := s.st.Prune(s.cfg.RetainReleases); err != nil {
-		s.log.Warn("prune failed", "err", err.Error())
-	}
+	s.pruneLocked()
 	return nil
 }
 
-// markPending has the next pod that starts activate m.
-func (s *Syncer) markPending(ctx context.Context, m *Manifest) error {
-	start, err := Lock(ctx, s.cfg.DataDir, startLock)
-	if err != nil {
+// Prune removes the old releases that no pod serves. Activating a release does that
+// too, but keeps one that a pod still serves at that moment. So whatever takes room
+// on the volume prunes first.
+func (s *Syncer) Prune(ctx context.Context) error {
+	return s.whenNoneStarts(ctx, func() error { s.pruneLocked(); return nil })
+}
+
+func (s *Syncer) pruneLocked() {
+	if err := s.st.Prune(s.cfg.RetainReleases); err != nil {
+		s.log.Warn("prune failed", "err", err.Error())
+	}
+}
+
+// install downloads m, unless the volume has it already, and passes it to use while
+// no pod is checking a release. The caller holds installLock.
+func (s *Syncer) install(ctx context.Context, m *Manifest, mb, sig string, use func(*Manifest) error) error {
+	// An old release may be published again. Without this, a pod that activates
+	// another one meanwhile would prune it.
+	held, err := Hold(s.st.releaseDir(safeVersion(m.Version)))
+	if err == nil {
+		defer held.Unlock()
+	} else if !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	defer start.Unlock()
-	return s.st.WritePending(m)
+	if err := s.stageRelease(ctx, m, mb, sig); err != nil {
+		return err
+	}
+	return s.whenNoneStarts(ctx, func() error { return use(m) })
 }
 
 // tryFetchAndStage checks the remote for a newer release during bootstrap and
@@ -207,10 +223,7 @@ func (s *Syncer) tryFetchAndStage(ctx context.Context, active *Manifest) error {
 	if m.Version == active.Version {
 		return nil
 	}
-	if err := s.stageRelease(ctx, m, mb, sig); err != nil {
-		return err
-	}
-	return s.markPending(ctx, m)
+	return s.install(ctx, m, mb, sig, s.st.WritePending)
 }
 
 // Watch is the updater loop. Each tick it fetches the signed manifest and, if a
@@ -266,10 +279,7 @@ func (s *Syncer) updateStep(ctx context.Context) error {
 		return nil // already current
 	}
 	if !installed && (pm == nil || pm.Version != m.Version) {
-		if err := s.stageRelease(ctx, m, mb, sig); err != nil {
-			return err
-		}
-		if err := s.markPending(ctx, m); err != nil {
+		if err := s.install(ctx, m, mb, sig, s.st.WritePending); err != nil {
 			return err
 		}
 		s.log.Info("staged pending release", "version", m.Version)
@@ -295,6 +305,9 @@ func (s *Syncer) stageRelease(ctx context.Context, m *Manifest, mb, sig string) 
 	safe := safeVersion(m.Version)
 	if _, err := s.st.ValidateRelease(safe); err == nil {
 		return nil // already have this release, verified
+	}
+	if err := s.Prune(ctx); err != nil {
+		return err
 	}
 	part := s.st.StagingPart(m)
 	if err := s.dl.DownloadArtifact(ctx, m, part); err != nil {

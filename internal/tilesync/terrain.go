@@ -97,6 +97,11 @@ func (s *Syncer) ImportTerrain(ctx context.Context, path, version string) (*Terr
 		return nil, err
 	}
 	defer install.Unlock()
+	source, err := s.receive(ctx, path)
+	if err != nil {
+		return nil, fmt.Errorf("terrain import: %w", err)
+	}
+	defer source.Unlock()
 
 	dst := TerrainPath(s.cfg.DataDir)
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {

@@ -114,6 +114,51 @@ func bake(t *testing.T, root, version string) {
 	if _, err := s.ImportLocal(within(t, 10*time.Second), baked, version); err != nil {
 		t.Fatal(err)
 	}
+	// In a test the next bake follows within the same few milliseconds, which is
+	// all that some file systems tell apart. Their order counts, so spread them.
+	all, err := s.st.ListReleases()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range all {
+		dir := s.st.releaseDir(name)
+		fi, err := os.Stat(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if at := fi.ModTime().Add(-time.Hour); os.Chtimes(dir, at, at) != nil {
+			t.Fatal("cannot age", dir)
+		}
+	}
+}
+
+// releases checks which ones are on the volume at root.
+func releases(t *testing.T, root string, want ...string) {
+	t.Helper()
+	got, err := NewStore(root, nil).ListReleases()
+	slices.Sort(got)
+	if err != nil || !slices.Equal(got, want) {
+		t.Errorf("releases %v, %v, want %v", got, err, want)
+	}
+}
+
+// leftover returns a volume with one release too many: v1, which a pod still served
+// when v3 was activated, and which nobody serves any more.
+func leftover(t *testing.T) string {
+	t.Helper()
+	root := t.TempDir()
+	bake(t, root, "v1")
+	served, err := Hold(NewStore(root, nil).releaseDir("v1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bake(t, root, "v2")
+	bake(t, root, "v3")
+	if err := served.Unlock(); err != nil {
+		t.Fatal(err)
+	}
+	releases(t, root, "v1", "v2", "v3")
+	return root
 }
 
 func TestPodsCheckThePlanetInTurn(t *testing.T) {
@@ -176,7 +221,7 @@ func TestStartActivatesDuringAnInstall(t *testing.T) {
 	bake(t, root, "v2")
 	bake(t, root, "v1")
 	s := NewSyncer(Config{DataDir: root}, nil)
-	if err := s.markPending(within(t, time.Second), &Manifest{Version: "v2"}); err != nil {
+	if err := s.st.WritePending(&Manifest{Version: "v2"}); err != nil {
 		t.Fatal(err)
 	}
 	defer hold(t, root, installLock).Unlock() // someone installs v3, for hours
@@ -231,21 +276,124 @@ func TestPodKeepsItsRelease(t *testing.T) {
 		bake(t, root, version)
 		serves(pod, "v1")
 	}
-	releases := func(want ...string) {
-		t.Helper()
-		got, err := pod.st.ListReleases()
-		slices.Sort(got)
-		if err != nil || !slices.Equal(got, want) {
-			t.Errorf("releases %v, %v, want %v", got, err, want)
-		}
-	}
-	releases("v1", "v3", "v4")
+	releases(t, root, "v1", "v3", "v4")
 	if err := inUse.Unlock(); err != nil {
 		t.Fatal(err)
 	}
 	serves(start(), "v4")
 	bake(t, root, "v5")
-	releases("v4", "v5")
+	releases(t, root, "v4", "v5")
+}
+
+func TestLeftoverReleaseMakesRoom(t *testing.T) {
+	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
+	v4 := newArtifactServer(t, priv, "v4", 0, 14)
+	defer v4.srv.Close()
+	elsewhere := func(archive []byte) string {
+		path := filepath.Join(t.TempDir(), "baked.pmtiles")
+		if err := os.WriteFile(path, archive, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		name string
+		run  func(*Syncer) error
+		want []string
+	}{
+		{"prune", func(s *Syncer) error {
+			return s.Prune(within(t, 10*time.Second))
+		}, []string{"v2", "v3"}},
+		{"download", func(s *Syncer) error {
+			return s.tryFetchAndStage(within(t, 10*time.Second), &Manifest{Version: "v3"})
+		}, []string{"v2", "v3", "v4"}},
+		{"terrain import", func(s *Syncer) error {
+			_, err := s.ImportTerrain(within(t, 10*time.Second), elsewhere(synthTerrain(12)), "t1")
+			return err
+		}, []string{"v2", "v3"}},
+		{"planet import", func(s *Syncer) error {
+			// Broken, so it is not activated: that would remove v1 as well.
+			if _, err := s.ImportLocal(within(t, 10*time.Second), elsewhere([]byte("broken")), "v4"); err == nil {
+				return errors.New("imported a broken archive")
+			}
+			return nil
+		}, []string{"v2", "v3"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := newSyncerFor(t, v4, pub).cfg
+			cfg.DataDir = leftover(t)
+			if err := tc.run(NewSyncer(cfg, nil)); err != nil {
+				t.Fatal(err)
+			}
+			releases(t, cfg.DataDir, tc.want...)
+		})
+	}
+}
+
+// What is being installed may lie in an old release directory: an import failed
+// halfway, or an old release is wanted back. It must not be removed as an old one,
+// not even by a pod that activates another release at that moment.
+func TestInstallKeepsAnOldRelease(t *testing.T) {
+	prune := func(s *Syncer) {
+		t.Helper()
+		if err := s.st.Prune(2); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	t.Run("import", func(t *testing.T) {
+		s := NewSyncer(Config{DataDir: leftover(t)}, nil)
+		v1 := s.st.PMTilesPathFor("v1")
+		source, err := s.receive(within(t, 10*time.Second), v1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prune(s)
+		if err := source.Unlock(); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ImportLocal(within(t, 10*time.Second), v1, "v1"); err != nil {
+			t.Fatal(err)
+		}
+		if m, err := s.st.ReadActive(); err != nil || m.Version != "v1" {
+			t.Fatalf("active %+v, %v, want v1", m, err)
+		}
+	})
+
+	t.Run("import from a folder in one", func(t *testing.T) {
+		s := NewSyncer(Config{DataDir: leftover(t)}, nil)
+		dir := s.st.releaseDir("incoming")
+		baked := filepath.Join(dir, "out", pmtilesName)
+		if err := os.MkdirAll(filepath.Dir(baked), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(baked, synthPMTiles(0, 14), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if at := time.Now().Add(-24 * time.Hour); os.Chtimes(dir, at, at) != nil {
+			t.Fatal("cannot age", dir)
+		}
+		if _, err := s.ImportLocal(within(t, 10*time.Second), baked, "v4"); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("publish", func(t *testing.T) {
+		s := NewSyncer(Config{DataDir: leftover(t)}, nil)
+		v1, err := s.st.ValidateRelease("v1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = s.install(within(t, 10*time.Second), v1, "", "", func(m *Manifest) error {
+			prune(s)
+			return s.st.WritePending(m)
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		prune(s) // from now on, the marker keeps it
+		releases(t, s.cfg.DataDir, "v1", "v2", "v3")
+	})
 }
 
 // deployment stands in for the API server and records the versions it is asked
@@ -330,6 +478,10 @@ func TestUpdatersOfTwoPods(t *testing.T) {
 		}
 	}
 	replace(pods[0])
+	// It has to ask even if v1 is gone from the volume by then.
+	if err := os.RemoveAll(pods[1].st.releaseDir("v1")); err != nil {
+		t.Fatal(err)
+	}
 	for i, want := range []int{1, 2} {
 		if err := pods[i].updateStep(within(t, 10*time.Second)); err != nil {
 			t.Fatal(err)

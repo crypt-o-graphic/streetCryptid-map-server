@@ -207,6 +207,21 @@ func servedDataset(dataDir, podDir string) (*tilesync.Manifest, string, error) {
 	if err != nil {
 		return nil, "", fmt.Errorf("active dataset pointer: %w", err)
 	}
+	m, path, err := releaseFor(st, ptr)
+	if podDir == "" || !errors.Is(err, os.ErrNotExist) {
+		return m, path, err
+	}
+	// This process keeps the pod's release on the volume, but only while it runs.
+	// Two newer ones have become active since, so the pod is about to be replaced.
+	// Until then the active one is better than none.
+	slog.Warn("the release of this pod is gone; serving the active one", "version", ptr.Version)
+	if ptr, err = st.ReadActivePointer(); err != nil {
+		return nil, "", fmt.Errorf("active dataset pointer: %w", err)
+	}
+	return releaseFor(st, ptr)
+}
+
+func releaseFor(st *tilesync.Store, ptr *tilesync.ActivePointer) (*tilesync.Manifest, string, error) {
 	if ptr.SafeDir == "" || ptr.SafeDir == "." || ptr.SafeDir == ".." ||
 		strings.ContainsAny(ptr.SafeDir, `/\`) || filepath.IsAbs(ptr.SafeDir) {
 		return nil, "", errors.New("invalid active release directory")
@@ -240,7 +255,7 @@ func servedDataset(dataDir, podDir string) (*tilesync.Manifest, string, error) {
 
 func runTiles(log *slog.Logger, args []string) error {
 	if len(args) == 0 {
-		return errors.New("usage: tiles <bootstrap|watch|verify>")
+		return errors.New("usage: tiles <bootstrap|watch|verify|prune|import|import-terrain>")
 	}
 	cfg, err := loadTileConfig(log)
 	if err != nil {
@@ -279,6 +294,12 @@ func runTiles(log *slog.Logger, args []string) error {
 		}
 		fmt.Printf("active release OK: version=%s zoom=%d-%d schema=%s\n", m.Version, m.MinZoom, m.MaxZoom, m.TileSchema)
 		return nil
+
+	case "prune":
+		// The planet bake's import runs this before it downloads the archive.
+		ctx, cancel := context.WithTimeout(context.Background(), envDuration("TILE_IMPORT_TIMEOUT", 6*time.Hour))
+		defer cancel()
+		return tilesync.NewSyncer(cfg, nil).Prune(ctx)
 
 	case "import":
 		// tiles import <pmtiles-path> [version]  — install a locally-baked file

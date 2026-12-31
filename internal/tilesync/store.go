@@ -313,9 +313,9 @@ func (s *Store) ListReleases() ([]string, error) {
 	return out, nil
 }
 
-// Prune keeps the newest `retain` releases, the active one and those that a pod
-// still serves, and removes the rest. Retention guarantees at least one rollback
-// target.
+// Prune keeps the newest `retain` releases, the active one, the pending one and
+// those that someone holds, and removes the rest. Retention guarantees at least
+// one rollback target.
 func (s *Store) Prune(retain int) error {
 	if retain < 1 {
 		retain = 1
@@ -335,6 +335,9 @@ func (s *Store) Prune(retain int) error {
 	}
 	if active != "" {
 		keep[active] = true
+	}
+	if pm, _ := s.ReadPending(); pm != nil {
+		keep[pm.SafeDir] = true
 	}
 	for _, name := range all {
 		if keep[name] {
