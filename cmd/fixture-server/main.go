@@ -38,7 +38,19 @@ func main() {
 	cacheDir := flag.String("cache-dir", "", "optional persistent fixture cache directory")
 	terrain := flag.String("terrain", "", "optional terrain.pmtiles (a bake_terrain.py output) to serve at /terrain")
 	replayDir := flag.String("replay", "", "development only: serve the tiles of the saved SCB3 streams (*.scb3) in this directory instead of the empty archive")
+	write := flag.String("write", "", "write the empty archive to this file, for `tiles import`, and exit")
 	flag.Parse()
+	if *write != "" {
+		archive, err := emptyArchive()
+		if err == nil {
+			err = os.WriteFile(*write, archive, 0o644)
+		}
+		if err != nil {
+			slog.Error("fixture archive not written", "err", err)
+			os.Exit(1)
+		}
+		return
+	}
 	terrainPath, replayPath = *terrain, *replayDir
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
