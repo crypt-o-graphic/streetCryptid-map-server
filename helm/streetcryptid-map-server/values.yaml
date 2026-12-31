@@ -25,6 +25,10 @@ strategy:
 # How long a new pod may take. Pods that start together check the planet in turn.
 progressDeadlineSeconds: 7200
 
+# A pod that is replaced serves for another 10 s, until every proxy has noticed,
+# and then finishes the responses in flight: api.httpWriteTimeout at most.
+terminationGracePeriodSeconds: 105
+
 image:
   # The custom Go API image built from this repository's Dockerfile (GHCR).
   repository: ghcr.io/crypt-o-graphic/streetcryptid-map-server

@@ -106,6 +106,9 @@ func TestChartReplicas(t *testing.T) {
 	for _, want := range []string{
 		"strategy:\n    type: RollingUpdate\n    rollingUpdate:\n      maxSurge: 1\n      maxUnavailable: 0\n",
 		affinity,
+		"terminationGracePeriodSeconds: 105\n", // 10 s of preStop, 90 s of httpWriteTimeout
+		"sleep:\n                seconds: 10\n",
+		"sleep:\n                seconds: 15 ",
 	} {
 		if !strings.Contains(one, want) {
 			t.Errorf("missing %q", want)

@@ -417,8 +417,10 @@ which the default `affinity` sees to. Two pods therefore cover a crash, a deploy
 and a data update, but not the loss or reboot of their node.
 
 - **Updates roll**, with a single replica too. A new pod checks the planet and
-  the bundle cache first, and only then replaces an old one. The node needs room
-  for one more pod meanwhile.
+  the bundle cache first, and only then replaces an old one. That one serves for
+  another 10 s, until every proxy has noticed, and finishes the responses in
+  flight (`terminationGracePeriodSeconds` covers both). The node needs room for
+  one more pod meanwhile.
 - **Pods that start together**, after a reboot for example, check the planet in
   turn. The first serves after one check, the second after two; side by side they
   would share the volume's speed and both need two.
@@ -442,7 +444,7 @@ and a data update, but not the loss or reboot of their node.
   that one upgrade. A rolling one waits forever: the volumes cannot follow while
   an old pod still runs.
 
-There is no HPA template.
+There is no HPA template. The chart needs Kubernetes 1.30 or later (`preStop.sleep`).
 
 The local reader supports PMTiles **v3 MVT**, internal and tile compression
 **none/gzip**, Hilbert IDs, root/leaf directories, sparse entries and RLE.

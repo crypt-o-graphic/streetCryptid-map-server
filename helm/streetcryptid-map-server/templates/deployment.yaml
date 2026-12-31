@@ -142,6 +142,10 @@ spec:
                 resourceFieldRef:
                   containerName: map-api
                   resource: limits.memory
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 10
           # It checks the whole bundle cache before it listens: gigabytes, and
           # slower while another pod checks the planet. Up to 40 minutes.
           startupProbe:
@@ -201,6 +205,10 @@ spec:
           # which drags map-api /readyz (it checks Martin's catalog) down with it.
           # Martin's health is instead gated by map-api's /readyz over pod-local
           # 127.0.0.1 -> that container's readiness is what governs the Service.
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: 15 # longer than map-api takes requests
           volumeMounts:
             - name: tiles
               mountPath: {{ .Values.tiles.dataDir }}
@@ -251,7 +259,7 @@ spec:
             {{- toYaml .Values.tiles.autoUpdate.resources | nindent 12 }}
         {{- end }}
 
-      terminationGracePeriodSeconds: 30
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
       volumes:
         - name: tiles
           persistentVolumeClaim:
