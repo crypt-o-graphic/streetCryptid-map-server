@@ -8,9 +8,9 @@ description: >-
 type: application
 # preStop.sleep
 kubeVersion: ">=1.30.0-0"
-version: 0.11.0
+version: 0.12.0
 # appVersion tracks the Go server image tag.
-appVersion: "0.11.0"
+appVersion: "0.12.0"
 keywords:
   - openmaptiles
   - martin
